@@ -1393,6 +1393,15 @@ impl PhysicalDeviceProperties {
             // Require `VK_KHR_storage_buffer_storage_class`
             extensions.push(khr::storage_buffer_storage_class::NAME);
 
+            // Optional `VK_KHR_get_memory_requirements2` and `VK_KHR_dedicated_allocation`
+            // (`VK_KHR_dedicated_allocation` depends on `VK_KHR_get_memory_requirements2`).
+            if self.supports_extension(khr::get_memory_requirements2::NAME) {
+                extensions.push(khr::get_memory_requirements2::NAME);
+                if self.supports_extension(khr::dedicated_allocation::NAME) {
+                    extensions.push(khr::dedicated_allocation::NAME);
+                }
+            }
+
             // Require `VK_KHR_multiview` if the associated feature was requested
             if requested_features.contains(wgt::Features::MULTIVIEW) {
                 extensions.push(khr::multiview::NAME);
@@ -2945,6 +2954,20 @@ impl super::Adapter {
         } else {
             None
         };
+        let core_1_1 = self.phd_capabilities.device_api_version >= vk::API_VERSION_1_1
+            && self.instance.instance_api_version >= vk::API_VERSION_1_1;
+        let get_memory_requirements2_fn = if core_1_1 {
+            Some(super::ExtensionFn::Promoted)
+        } else if enabled_extensions.contains(&khr::get_memory_requirements2::NAME) {
+            Some(super::ExtensionFn::Extension(
+                khr::get_memory_requirements2::Device::new(&self.instance.raw, &raw_device),
+            ))
+        } else {
+            None
+        };
+        let dedicated_allocation = core_1_1
+            || (get_memory_requirements2_fn.is_some()
+                && enabled_extensions.contains(&khr::dedicated_allocation::NAME));
         let ray_tracing_fns = if enabled_extensions.contains(&khr::acceleration_structure::NAME)
             && enabled_extensions.contains(&khr::buffer_device_address::NAME)
         {
@@ -3286,6 +3309,8 @@ impl super::Adapter {
                 debug_utils: debug_utils_fn,
                 draw_indirect_count: indirect_count_fn,
                 timeline_semaphore: timeline_semaphore_fn,
+                get_memory_requirements2: get_memory_requirements2_fn,
+                dedicated_allocation,
                 ray_tracing: ray_tracing_fns,
                 ray_tracing_pipelines: ray_tracing_pipeline_fns,
                 mesh_shading: mesh_shading_fns,

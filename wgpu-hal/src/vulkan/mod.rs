@@ -426,6 +426,8 @@ struct DeviceExtensionFunctions {
     debug_utils: Option<ext::debug_utils::Device>,
     draw_indirect_count: Option<khr::draw_indirect_count::Device>,
     timeline_semaphore: Option<ExtensionFn<khr::timeline_semaphore::Device>>,
+    get_memory_requirements2: Option<ExtensionFn<khr::get_memory_requirements2::Device>>,
+    dedicated_allocation: bool,
     ray_tracing: Option<RayTracingDeviceExtensionFunctions>,
     ray_tracing_pipelines: Option<khr::ray_tracing_pipeline::Device>,
     mesh_shading: Option<ext::mesh_shader::Device>,

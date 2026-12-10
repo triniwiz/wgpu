@@ -468,12 +468,28 @@ impl AllocationSizes {
         const MB: u64 = 1024 * 1024;
 
         match memory_hints {
+            #[cfg(target_os = "android")]
+            wgt::MemoryHints::Performance => Self {
+                min_device_memblock_size: 16 * MB,
+                max_device_memblock_size: 64 * MB,
+                min_host_memblock_size: 8 * MB,
+                max_host_memblock_size: 32 * MB,
+            },
+            #[cfg(not(target_os = "android"))]
             wgt::MemoryHints::Performance => Self {
                 min_device_memblock_size: 128 * MB,
                 max_device_memblock_size: 256 * MB,
                 min_host_memblock_size: 64 * MB,
                 max_host_memblock_size: 128 * MB,
             },
+            #[cfg(target_os = "android")]
+            wgt::MemoryHints::MemoryUsage => Self {
+                min_device_memblock_size: 4 * MB,
+                max_device_memblock_size: 16 * MB,
+                min_host_memblock_size: 4 * MB,
+                max_host_memblock_size: 16 * MB,
+            },
+            #[cfg(not(target_os = "android"))]
             wgt::MemoryHints::MemoryUsage => Self {
                 min_device_memblock_size: 8 * MB,
                 max_device_memblock_size: 64 * MB,
@@ -3173,6 +3189,27 @@ mod tests {
     fn test_default_limits() {
         let limits = wgt::Limits::default();
         assert!(limits.max_bind_groups <= MAX_BIND_GROUPS as u32);
+    }
+
+    #[test]
+    fn test_allocation_sizes_from_memory_hints() {
+        const MB: u64 = 1024 * 1024;
+        for hint in [wgt::MemoryHints::Performance, wgt::MemoryHints::MemoryUsage] {
+            let sizes = AllocationSizes::from_memory_hints(&hint);
+            assert!(sizes.min_device_memblock_size >= 4 * MB);
+            assert!(sizes.min_device_memblock_size <= sizes.max_device_memblock_size);
+            assert!(sizes.min_host_memblock_size >= 4 * MB);
+            assert!(sizes.min_host_memblock_size <= sizes.max_host_memblock_size);
+
+            let transient = sizes.transient();
+            assert!(transient.min_device_memblock_size <= sizes.min_device_memblock_size);
+            assert!(transient.min_host_memblock_size <= sizes.min_host_memblock_size);
+            #[cfg(any(dx12, vulkan))]
+            {
+                let _: gpu_allocator::AllocationSizes = sizes.into();
+                let _: gpu_allocator::AllocationSizes = transient.into();
+            }
+        }
     }
 }
 

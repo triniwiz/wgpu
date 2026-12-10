@@ -3,6 +3,9 @@ use arrayvec::ArrayVec;
 use ash::vk;
 use hashbrown::{HashMap, HashSet};
 
+#[cfg(target_os = "android")]
+const POOL_MIN_SETS: u32 = 16;
+#[cfg(not(target_os = "android"))]
 const POOL_MIN_SETS: u32 = 64;
 const POOL_MAX_SETS: u32 = 512;
 

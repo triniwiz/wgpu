@@ -15,6 +15,25 @@ use wgpu_sync::{Mutex, RwLock};
 use super::{conv, descriptor::DescriptorCounts, RawTlasInstance};
 use crate::TlasInstance;
 
+const DEDICATED_ALLOCATION_THRESHOLD_BYTES: u64 = 4 * 1024 * 1024;
+
+#[derive(Copy, Clone)]
+struct MemoryRequirementsInfo {
+    requirements: vk::MemoryRequirements,
+    requires_dedicated: bool,
+    prefers_dedicated: bool,
+}
+
+fn should_use_dedicated_allocation(
+    supports_dedicated: bool,
+    requires_dedicated: bool,
+    prefers_dedicated: bool,
+    size: u64,
+) -> bool {
+    supports_dedicated
+        && (requires_dedicated || prefers_dedicated || size >= DEDICATED_ALLOCATION_THRESHOLD_BYTES)
+}
+
 impl super::DeviceShared {
     /// Set the name of `object` to `name`.
     ///
@@ -606,21 +625,23 @@ impl super::Device {
             // VK_ERROR_COMPRESSION_EXHAUSTED_EXT
             super::map_host_device_oom_and_ioca_err(err)
         }
-        let mut req = unsafe { self.shared.raw.get_image_memory_requirements(raw) };
+        let mut mem_info = self.shared.get_image_memory_requirements(raw);
 
         if desc.usage.contains(wgt::TextureUses::TRANSIENT) {
             let mem_type_index = self.find_memory_type_index(
-                req.memory_type_bits,
+                mem_info.requirements.memory_type_bits,
                 vk::MemoryPropertyFlags::LAZILY_ALLOCATED,
             );
             if let Some(mem_type_index) = mem_type_index {
-                req.memory_type_bits = 1 << mem_type_index;
+                mem_info.requirements.memory_type_bits = 1 << mem_type_index;
             }
         }
 
         Ok(ImageWithoutMemory {
             raw,
-            requirements: req,
+            requirements: mem_info.requirements,
+            requires_dedicated_allocation: mem_info.requires_dedicated,
+            prefers_dedicated_allocation: mem_info.prefers_dedicated,
         })
     }
 
@@ -1226,7 +1247,8 @@ impl crate::Device for super::Device {
                 .map_err(super::map_host_device_oom_and_ioca_err)?
         };
 
-        let mut requirements = unsafe { self.shared.raw.get_buffer_memory_requirements(raw) };
+        let mem_info = self.shared.get_buffer_memory_requirements(raw);
+        let mut requirements = mem_info.requirements;
 
         let is_cpu_read = desc.usage.contains(wgt::BufferUses::MAP_READ);
         let is_cpu_write = desc.usage.contains(wgt::BufferUses::MAP_WRITE);
@@ -1264,6 +1286,24 @@ impl crate::Device for super::Device {
                 .max(self.shared.private_caps.shader_binding_table_alignment as u64);
         }
 
+        // Mappable buffers are mostly per-write staging: a dedicated allocation for each large
+        // one would cost a vkAllocateMemory and a map on every upload.
+        let size_for_dedicated = if is_cpu_read || is_cpu_write {
+            0
+        } else {
+            requirements.size
+        };
+        let allocation_scheme = if should_use_dedicated_allocation(
+            self.shared.extension_fns.dedicated_allocation,
+            mem_info.requires_dedicated,
+            mem_info.prefers_dedicated,
+            size_for_dedicated,
+        ) {
+            gpu_allocator::vulkan::AllocationScheme::DedicatedBuffer(raw)
+        } else {
+            gpu_allocator::vulkan::AllocationScheme::GpuAllocatorManaged
+        };
+
         let allocation = self
             .mem_allocator
             .allocate(
@@ -1277,7 +1317,7 @@ impl crate::Device for super::Device {
                     },
                     location,
                     linear: true, // Buffers are always linear
-                    allocation_scheme: gpu_allocator::vulkan::AllocationScheme::GpuAllocatorManaged,
+                    allocation_scheme,
                 },
             )
             .inspect_err(|_| {
@@ -1430,6 +1470,17 @@ impl crate::Device for super::Device {
 
         let name = desc.label.unwrap_or("Unlabeled texture");
 
+        let allocation_scheme = if should_use_dedicated_allocation(
+            self.shared.extension_fns.dedicated_allocation,
+            image.requires_dedicated_allocation,
+            image.prefers_dedicated_allocation,
+            image.requirements.size,
+        ) {
+            gpu_allocator::vulkan::AllocationScheme::DedicatedImage(image.raw)
+        } else {
+            gpu_allocator::vulkan::AllocationScheme::GpuAllocatorManaged
+        };
+
         let allocation = self
             .mem_allocator
             .allocate(
@@ -1443,7 +1494,7 @@ impl crate::Device for super::Device {
                     },
                     location: gpu_allocator::MemoryLocation::GpuOnly,
                     linear: false,
-                    allocation_scheme: gpu_allocator::vulkan::AllocationScheme::GpuAllocatorManaged,
+                    allocation_scheme,
                 },
             )
             .inspect_err(|_| {
@@ -3378,6 +3429,70 @@ impl crate::Device for super::Device {
 }
 
 impl super::DeviceShared {
+    fn query_memory_requirements(
+        &self,
+        fallback: impl FnOnce() -> vk::MemoryRequirements,
+        ext_query: impl FnOnce(
+            &super::ExtensionFn<ash::khr::get_memory_requirements2::Device>,
+            &mut vk::MemoryRequirements2<'_>,
+        ),
+    ) -> MemoryRequirementsInfo {
+        if self.extension_fns.dedicated_allocation {
+            if let Some(ref ext) = self.extension_fns.get_memory_requirements2 {
+                let mut dedicated = vk::MemoryDedicatedRequirements::default();
+                let requirements = {
+                    let mut reqs2 = vk::MemoryRequirements2::default().push_next(&mut dedicated);
+                    ext_query(ext, &mut reqs2);
+                    reqs2.memory_requirements
+                };
+                return MemoryRequirementsInfo {
+                    requirements,
+                    requires_dedicated: dedicated.requires_dedicated_allocation != vk::FALSE,
+                    prefers_dedicated: dedicated.prefers_dedicated_allocation != vk::FALSE,
+                };
+            }
+        }
+        MemoryRequirementsInfo {
+            requirements: fallback(),
+            requires_dedicated: false,
+            prefers_dedicated: false,
+        }
+    }
+
+    fn get_image_memory_requirements(&self, image: vk::Image) -> MemoryRequirementsInfo {
+        self.query_memory_requirements(
+            || unsafe { self.raw.get_image_memory_requirements(image) },
+            |ext, reqs2| {
+                let info = vk::ImageMemoryRequirementsInfo2::default().image(image);
+                match *ext {
+                    super::ExtensionFn::Promoted => unsafe {
+                        self.raw.get_image_memory_requirements2(&info, reqs2);
+                    },
+                    super::ExtensionFn::Extension(ref ext) => unsafe {
+                        ext.get_image_memory_requirements2(&info, reqs2);
+                    },
+                }
+            },
+        )
+    }
+
+    fn get_buffer_memory_requirements(&self, buffer: vk::Buffer) -> MemoryRequirementsInfo {
+        self.query_memory_requirements(
+            || unsafe { self.raw.get_buffer_memory_requirements(buffer) },
+            |ext, reqs2| {
+                let info = vk::BufferMemoryRequirementsInfo2::default().buffer(buffer);
+                match *ext {
+                    super::ExtensionFn::Promoted => unsafe {
+                        self.raw.get_buffer_memory_requirements2(&info, reqs2);
+                    },
+                    super::ExtensionFn::Extension(ref ext) => unsafe {
+                        ext.get_buffer_memory_requirements2(&info, reqs2);
+                    },
+                }
+            },
+        )
+    }
+
     pub(super) fn new_binary_semaphore(
         &self,
         name: &str,
@@ -3516,4 +3631,41 @@ impl super::DeviceShared {
 struct ImageWithoutMemory {
     raw: vk::Image,
     requirements: vk::MemoryRequirements,
+    requires_dedicated_allocation: bool,
+    prefers_dedicated_allocation: bool,
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{should_use_dedicated_allocation, DEDICATED_ALLOCATION_THRESHOLD_BYTES};
+
+    #[test]
+    fn dedicated_allocation_selection() {
+        assert!(!should_use_dedicated_allocation(
+            false,
+            true,
+            true,
+            64 * 1024 * 1024
+        ));
+        assert!(!should_use_dedicated_allocation(
+            true,
+            false,
+            false,
+            1024 * 1024
+        ));
+        assert!(!should_use_dedicated_allocation(
+            true,
+            false,
+            false,
+            DEDICATED_ALLOCATION_THRESHOLD_BYTES - 1
+        ));
+        assert!(should_use_dedicated_allocation(
+            true,
+            false,
+            false,
+            DEDICATED_ALLOCATION_THRESHOLD_BYTES
+        ));
+        assert!(should_use_dedicated_allocation(true, true, false, 4096));
+        assert!(should_use_dedicated_allocation(true, false, true, 4096));
+    }
 }
