@@ -2246,6 +2246,8 @@ impl Queue {
 
         self.device.lose_if_oom();
 
+        self.device.deferred_resource_destruction();
+
         api_log!("Queue::submit returned submit index {submit_index}");
 
         Ok(submit_index)
@@ -2661,4 +2663,129 @@ fn validate_command_buffer(
         }
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use alloc::{borrow::Cow, string::String, vec::Vec};
+    use hal::Instance as _;
+
+    use crate::{
+        binding_model::{
+            BindGroupDescriptor, BindGroupEntry, BindGroupLayoutDescriptor, BindingResource,
+        },
+        instance::Instance,
+        resource::{RawResourceAccess as _, TextureViewDescriptor},
+    };
+
+    #[test]
+    fn submit_drains_deferred_resource_destruction() {
+        let hal_instance = unsafe {
+            <hal::api::Noop as hal::Api>::Instance::init(&hal::InstanceDescriptor {
+                name: "test",
+                flags: wgt::InstanceFlags::default(),
+                memory_budget_thresholds: wgt::MemoryBudgetThresholds::default(),
+                backend_options: wgt::BackendOptions {
+                    noop: wgt::NoopBackendOptions {
+                        enable: true,
+                        features: Some(wgt::Features::empty()),
+                        limits: Some(wgt::Limits::downlevel_webgl2_defaults()),
+                        ..Default::default()
+                    },
+                    ..Default::default()
+                },
+                telemetry: None,
+                display: None,
+            })
+        }
+        .unwrap();
+        let instance = Instance::from_hal_instance::<hal::api::Noop>(
+            String::from("test"),
+            hal_instance,
+        );
+        let adapter = instance
+            .request_adapter(&wgt::RequestAdapterOptions::default(), wgt::Backends::NOOP)
+            .unwrap();
+        let (device, queue) = adapter
+            .request_device(&wgt::DeviceDescriptor {
+                required_limits: wgt::Limits::downlevel_webgl2_defaults(),
+                ..Default::default()
+            })
+            .unwrap();
+
+        let texture = device.create_texture(&wgt::TextureDescriptor {
+            label: None,
+            size: wgt::Extent3d {
+                width: 1,
+                height: 1,
+                depth_or_array_layers: 1,
+            },
+            mip_level_count: 1,
+            sample_count: 1,
+            dimension: wgt::TextureDimension::D2,
+            format: wgt::TextureFormat::Rgba8Unorm,
+            usage: wgt::TextureUsages::COPY_DST | wgt::TextureUsages::TEXTURE_BINDING,
+            view_formats: Vec::new(),
+            texture_binding_view_dimension: None,
+        });
+        let view = texture.create_view(&TextureViewDescriptor::default());
+        let bind_group_layout = device.create_bind_group_layout(&BindGroupLayoutDescriptor {
+            label: None,
+            entries: Cow::Borrowed(&[wgt::BindGroupLayoutEntry {
+                binding: 0,
+                visibility: wgt::ShaderStages::FRAGMENT,
+                ty: wgt::BindingType::Texture {
+                    sample_type: wgt::TextureSampleType::Float { filterable: false },
+                    view_dimension: wgt::TextureViewDimension::D2,
+                    multisampled: false,
+                },
+                count: None,
+            }]),
+        });
+        let bind_group = device.create_bind_group(&BindGroupDescriptor {
+            label: None,
+            layout: bind_group_layout,
+            entries: Cow::Borrowed(&[BindGroupEntry {
+                binding: 0,
+                resource: BindingResource::TextureView(view.clone()),
+            }]),
+        });
+
+        queue.write_texture(
+            wgt::TexelCopyTextureInfo {
+                texture: texture.clone(),
+                mip_level: 0,
+                origin: wgt::Origin3d::ZERO,
+                aspect: wgt::TextureAspect::All,
+            },
+            &[0u8; 4],
+            &wgt::TexelCopyBufferLayout {
+                offset: 0,
+                bytes_per_row: Some(4),
+                rows_per_image: Some(1),
+            },
+            &wgt::Extent3d {
+                width: 1,
+                height: 1,
+                depth_or_array_layers: 1,
+            },
+        );
+        texture.destroy();
+
+        {
+            let snatch_guard = device.snatchable_lock.read();
+            assert!(view.raw(&snatch_guard).is_some());
+            assert!(bind_group.state().unwrap().raw.get(&snatch_guard).is_some());
+        }
+
+        queue.submit(&[]).unwrap();
+
+        assert!(
+            device.deferred_destroy.lock().is_empty(),
+            "Queue::submit must drain deferred_destroy without requiring Device::poll"
+        );
+        let snatch_guard = device.snatchable_lock.read();
+        assert!(view.raw(&snatch_guard).is_none());
+        assert!(bind_group.state().unwrap().raw.get(&snatch_guard).is_none());
+    }
 }
