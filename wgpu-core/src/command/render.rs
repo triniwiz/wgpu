@@ -1517,7 +1517,35 @@ impl RenderPassInfo {
             });
         }
 
-        let mut attachment_set = crate::FastHashSet::default();
+        type AttachmentKey = (crate::track::TrackerIndex, u32, u32);
+        enum AttachmentSet {
+            Inline(ArrayVec<AttachmentKey, 8>),
+            Heap(crate::FastHashSet<AttachmentKey>),
+        }
+        impl AttachmentSet {
+            fn insert(&mut self, key: AttachmentKey) -> bool {
+                match self {
+                    Self::Inline(entries) => {
+                        if entries.contains(&key) {
+                            return false;
+                        }
+                        if entries.try_push(key).is_ok() {
+                            return true;
+                        }
+                        let mut heap = crate::FastHashSet::with_capacity_and_hasher(
+                            entries.len() + 1,
+                            Default::default(),
+                        );
+                        heap.extend(entries.drain(..));
+                        heap.insert(key);
+                        *self = Self::Heap(heap);
+                        true
+                    }
+                    Self::Heap(set) => set.insert(key),
+                }
+            }
+        }
+        let mut attachment_set = AttachmentSet::Inline(ArrayVec::new());
 
         let mut color_attachments_hal =
             ArrayVec::<Option<hal::ColorAttachment<_>>, { hal::MAX_COLOR_ATTACHMENTS }>::new();
@@ -1588,7 +1616,7 @@ impl RenderPassInfo {
             .map_err(RenderPassErrorInner::ColorAttachment)?;
 
             fn check_attachment_overlap(
-                attachment_set: &mut crate::FastHashSet<(crate::track::TrackerIndex, u32, u32)>,
+                attachment_set: &mut AttachmentSet,
                 view: &TextureView,
                 depth_slice: Option<u32>,
             ) -> Result<(), ColorAttachmentError> {

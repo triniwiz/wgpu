@@ -14,9 +14,14 @@ use crate::{
     FastHashMap,
 };
 use alloc::{boxed::Box, string::ToString, sync::Arc, vec, vec::Vec};
-use core::{mem::size_of, num::NonZeroU64};
+use core::{mem::size_of, num::NonZeroU64, ptr::NonNull};
 use scopeguard::{guard, ScopeGuard};
+use smallvec::SmallVec;
 use wgt::Limits;
+
+const STAGING_CHUNK_SIZE: u64 = 64 << 10;
+
+const MAX_FREE_STAGING_ENTRIES: usize = 8;
 
 /// Note: This needs to be under:
 ///
@@ -56,6 +61,7 @@ pub(crate) struct Draw {
 
     free_indirect_entries: Mutex<Vec<BufferPoolEntry>>,
     free_metadata_entries: Mutex<Vec<BufferPoolEntry>>,
+    free_staging_entries: Mutex<Vec<StagingEntry>>,
 }
 
 impl Draw {
@@ -168,6 +174,7 @@ impl Draw {
 
             free_indirect_entries: Mutex::new(rank::BUFFER_POOL, Vec::new()),
             free_metadata_entries: Mutex::new(rank::BUFFER_POOL, Vec::new()),
+            free_staging_entries: Mutex::new(rank::BUFFER_POOL, Vec::new()),
         })
     }
 
@@ -215,20 +222,23 @@ impl Draw {
         device: &dyn hal::DynDevice,
         instance_flags: wgt::InstanceFlags,
     ) -> Result<BufferPoolEntry, hal::DeviceError> {
-        let mut free_buffers = self.free_indirect_entries.lock();
-        match free_buffers.pop() {
-            Some(buffer) => Ok(buffer),
-            None => {
-                let usage = wgt::BufferUses::INDIRECT | wgt::BufferUses::STORAGE_READ_WRITE;
-                create_buffer_and_bind_group(
-                    device,
-                    usage,
-                    self.dst_bind_group_layout.as_ref(),
-                    hal_label(Some("(wgpu internal) Indirect draw validation destination buffer"), instance_flags),
-                    hal_label(Some("(wgpu internal) Indirect draw validation destination bind group layout"), instance_flags),
-                )
-            }
+        if let Some(buffer) = self.free_indirect_entries.lock().pop() {
+            return Ok(buffer);
         }
+        let usage = wgt::BufferUses::INDIRECT | wgt::BufferUses::STORAGE_READ_WRITE;
+        create_buffer_and_bind_group(
+            device,
+            usage,
+            self.dst_bind_group_layout.as_ref(),
+            hal_label(
+                Some("(wgpu internal) Indirect draw validation destination buffer"),
+                instance_flags,
+            ),
+            hal_label(
+                Some("(wgpu internal) Indirect draw validation destination bind group layout"),
+                instance_flags,
+            ),
+        )
     }
 
     fn release_dst_entries(&self, entries: impl Iterator<Item = BufferPoolEntry>) {
@@ -240,30 +250,77 @@ impl Draw {
         device: &dyn hal::DynDevice,
         instance_flags: wgt::InstanceFlags,
     ) -> Result<BufferPoolEntry, hal::DeviceError> {
-        let mut free_buffers = self.free_metadata_entries.lock();
-        match free_buffers.pop() {
-            Some(buffer) => Ok(buffer),
-            None => {
-                let usage = wgt::BufferUses::COPY_DST | wgt::BufferUses::STORAGE_READ_ONLY;
-                create_buffer_and_bind_group(
-                    device,
-                    usage,
-                    self.metadata_bind_group_layout.as_ref(),
-                    hal_label(
-                        Some("(wgpu internal) Indirect draw validation metadata buffer"),
-                        instance_flags,
-                    ),
-                    hal_label(
-                        Some("(wgpu internal) Indirect draw validation metadata bind group layout"),
-                        instance_flags,
-                    ),
-                )
-            }
+        if let Some(buffer) = self.free_metadata_entries.lock().pop() {
+            return Ok(buffer);
         }
+        let usage = wgt::BufferUses::COPY_DST | wgt::BufferUses::STORAGE_READ_ONLY;
+        create_buffer_and_bind_group(
+            device,
+            usage,
+            self.metadata_bind_group_layout.as_ref(),
+            hal_label(
+                Some("(wgpu internal) Indirect draw validation metadata buffer"),
+                instance_flags,
+            ),
+            hal_label(
+                Some("(wgpu internal) Indirect draw validation metadata bind group layout"),
+                instance_flags,
+            ),
+        )
     }
 
     fn release_metadata_entries(&self, entries: impl Iterator<Item = BufferPoolEntry>) {
         self.free_metadata_entries.lock().extend(entries);
+    }
+
+    fn acquire_staging_entry(&self, device: &Device) -> Result<StagingEntry, DeviceError> {
+        if let Some(entry) = self.free_staging_entries.lock().pop() {
+            return Ok(entry);
+        }
+        let raw_device = device.raw();
+        let desc = hal::BufferDescriptor {
+            label: hal_label(
+                Some("(wgpu internal) Indirect draw validation staging"),
+                device.instance_flags,
+            ),
+            size: STAGING_CHUNK_SIZE,
+            usage: wgt::BufferUses::MAP_WRITE | wgt::BufferUses::COPY_SRC,
+            memory_flags: hal::MemoryFlags::empty(),
+        };
+        let (raw, _) =
+            unsafe { raw_device.create_buffer(&desc) }.map_err(|e| device.handle_hal_error(e))?;
+        let mapping = match unsafe { raw_device.map_buffer(raw.as_ref(), 0..STAGING_CHUNK_SIZE) } {
+            Ok(mapping) => mapping,
+            Err(e) => {
+                unsafe { raw_device.destroy_buffer(raw) };
+                return Err(device.handle_hal_error(e));
+            }
+        };
+        Ok(StagingEntry {
+            raw,
+            ptr: mapping.ptr,
+            is_coherent: mapping.is_coherent,
+        })
+    }
+
+    fn release_staging_entries(
+        &self,
+        device: &dyn hal::DynDevice,
+        entries: impl Iterator<Item = StagingEntry>,
+    ) {
+        let mut free = self.free_staging_entries.lock();
+        let mut to_destroy = SmallVec::<[StagingEntry; 4]>::new();
+        for entry in entries {
+            if free.len() < MAX_FREE_STAGING_ENTRIES {
+                free.push(entry);
+            } else {
+                to_destroy.push(entry);
+            }
+        }
+        drop(free);
+        for entry in to_destroy {
+            entry.dispose(device);
+        }
     }
 
     /// Injects a compute pass that will validate all indirect draws in the current render pass.
@@ -282,58 +339,103 @@ impl Draw {
             return Ok(());
         }
 
-        let max_staging_buffer_size = 1 << 26; // ~67MiB
+        // GL cannot use a buffer while it stays mapped, so fall back to one-off staging buffers
+        // there and for oversized single batches that exceed one pooled chunk.
+        let use_staging_pool = device.backend() != wgt::Backend::Gl;
+        const MAX_ONE_OFF_STAGING_BUFFER_SIZE: usize = 1 << 26;
 
-        let mut staging_buffers = Vec::new();
+        let mut one_off_staging_buffers = Vec::new();
+        let mut one_off_current_size = 0usize;
+        let mut current_metadata_entry = None;
 
-        let mut current_size = 0;
         for batch in batches.values_mut() {
-            let data = batch.metadata();
-            let offset = if current_size + data.len() > max_staging_buffer_size {
-                let staging_buffer =
-                    StagingBuffer::new(device, NonZeroU64::new(current_size as u64).unwrap())?;
-                staging_buffers.push(staging_buffer);
-                current_size = data.len();
-                0
-            } else {
-                let offset = current_size;
-                current_size += data.len();
-                offset as u64
-            };
-            batch.staging_buffer_index = staging_buffers.len();
-            batch.staging_buffer_offset = offset;
-        }
-        if current_size != 0 {
-            let staging_buffer =
-                StagingBuffer::new(device, NonZeroU64::new(current_size as u64).unwrap())?;
-            staging_buffers.push(staging_buffer);
-        }
+            let (metadata_resource_index, metadata_buffer_offset, staging_location) = {
+                let data = batch.metadata();
+                let data_size = data.len() as u64;
+                let (metadata_resource_index, metadata_buffer_offset) = resources
+                    .get_metadata_subrange(self, data_size, &mut current_metadata_entry)?;
 
-        for batch in batches.values() {
-            let data = batch.metadata();
-            let staging_buffer = &mut staging_buffers[batch.staging_buffer_index];
-            unsafe {
-                staging_buffer.write_with_offset(
-                    data,
-                    0,
-                    batch.staging_buffer_offset as isize,
-                    data.len(),
+                let staging_location = if use_staging_pool && data_size <= STAGING_CHUNK_SIZE {
+                    let (staging_index, staging_offset) =
+                        resources.get_staging_subrange(self, data_size)?;
+                    let used = &resources.staging_entries[staging_index];
+                    unsafe {
+                        core::ptr::copy_nonoverlapping(
+                            data.as_ptr(),
+                            used.entry.ptr.as_ptr().add(staging_offset as usize),
+                            data.len(),
+                        );
+                    }
+                    BatchStagingLocation::Pooled {
+                        index: staging_index,
+                        offset: staging_offset,
+                    }
+                } else {
+                    let offset =
+                        if one_off_current_size + data.len() > MAX_ONE_OFF_STAGING_BUFFER_SIZE {
+                            let staging_buffer = StagingBuffer::new(
+                                device,
+                                NonZeroU64::new(one_off_current_size as u64).unwrap(),
+                            )?;
+                            one_off_staging_buffers.push(staging_buffer);
+                            one_off_current_size = data.len();
+                            0
+                        } else {
+                            let offset = one_off_current_size;
+                            one_off_current_size += data.len();
+                            offset as u64
+                        };
+                    BatchStagingLocation::OneOff {
+                        index: one_off_staging_buffers.len(),
+                        offset,
+                    }
+                };
+                (
+                    metadata_resource_index,
+                    metadata_buffer_offset,
+                    staging_location,
                 )
             };
-        }
 
-        let staging_buffers: Vec<_> = staging_buffers
-            .into_iter()
-            .map(|buffer| buffer.flush())
-            .collect();
-
-        let mut current_metadata_entry = None;
-        for batch in batches.values_mut() {
-            let data = batch.metadata();
-            let (metadata_resource_index, metadata_buffer_offset) =
-                resources.get_metadata_subrange(data.len() as u64, &mut current_metadata_entry)?;
             batch.metadata_resource_index = metadata_resource_index;
             batch.metadata_buffer_offset = metadata_buffer_offset;
+            batch.staging_location = staging_location;
+        }
+        if one_off_current_size != 0 {
+            let staging_buffer = StagingBuffer::new(
+                device,
+                NonZeroU64::new(one_off_current_size as u64).unwrap(),
+            )?;
+            one_off_staging_buffers.push(staging_buffer);
+        }
+
+        let one_off_staging_buffers: Vec<_> = if one_off_staging_buffers.is_empty() {
+            Vec::new()
+        } else {
+            for batch in batches.values() {
+                if let BatchStagingLocation::OneOff { index, offset } = batch.staging_location {
+                    let data = batch.metadata();
+                    let staging_buffer = &mut one_off_staging_buffers[index];
+                    unsafe {
+                        staging_buffer.write_with_offset(data, 0, offset as isize, data.len())
+                    };
+                }
+            }
+            one_off_staging_buffers
+                .into_iter()
+                .map(|buffer| buffer.flush())
+                .collect()
+        };
+
+        for used in resources.staging_entries.iter() {
+            if used.dirty && !used.entry.is_coherent {
+                let range = 0..used.cursor;
+                unsafe {
+                    device
+                        .raw()
+                        .flush_mapped_ranges(used.entry.raw.as_ref(), core::slice::from_ref(&range));
+                }
+            }
         }
 
         let buffer_barrier_scratch = &mut BufferBarrierScratch::new();
@@ -341,12 +443,28 @@ impl Draw {
 
         BufferBarriers::new(buffer_barrier_scratch)
             .extend(
+                resources
+                    .staging_entries
+                    .iter()
+                    .filter(|used| used.dirty && !used.barrier_recorded)
+                    .map(|used| hal::BufferBarrier {
+                        buffer: used.entry.raw.as_ref(),
+                        usage: hal::StateTransition {
+                            from: wgt::BufferUses::MAP_WRITE,
+                            to: wgt::BufferUses::COPY_SRC,
+                        },
+                    }),
+            )
+            .extend(
                 batches
                     .values()
-                    .map(|batch| batch.staging_buffer_index)
+                    .filter_map(|batch| match batch.staging_location {
+                        BatchStagingLocation::OneOff { index, .. } => Some(index),
+                        BatchStagingLocation::Pooled { .. } => None,
+                    })
                     .unique(unique_index_scratch)
                     .map(|index| hal::BufferBarrier {
-                        buffer: staging_buffers[index].raw(),
+                        buffer: one_off_staging_buffers[index].raw(),
                         usage: hal::StateTransition {
                             from: wgt::BufferUses::MAP_WRITE,
                             to: wgt::BufferUses::COPY_SRC,
@@ -368,20 +486,33 @@ impl Draw {
             )
             .encode(encoder);
 
+        for used in resources.staging_entries.iter_mut() {
+            if core::mem::take(&mut used.dirty) {
+                used.barrier_recorded = true;
+            }
+        }
+
         for batch in batches.values() {
             let data = batch.metadata();
             let data_size = NonZeroU64::new(data.len() as u64).unwrap();
 
-            let staging_buffer = &staging_buffers[batch.staging_buffer_index];
+            let (staging_raw, src_offset) = match batch.staging_location {
+                BatchStagingLocation::Pooled { index, offset } => {
+                    (resources.staging_entries[index].entry.raw.as_ref(), offset)
+                }
+                BatchStagingLocation::OneOff { index, offset } => {
+                    (one_off_staging_buffers[index].raw(), offset)
+                }
+            };
 
             let metadata_buffer = resources.get_metadata_buffer(batch.metadata_resource_index);
 
             unsafe {
                 encoder.copy_buffer_to_buffer(
-                    staging_buffer.raw(),
+                    staging_raw,
                     metadata_buffer,
                     &[hal::BufferCopy {
-                        src_offset: batch.staging_buffer_offset,
+                        src_offset,
                         dst_offset: batch.metadata_buffer_offset,
                         size: data_size,
                     }],
@@ -389,7 +520,7 @@ impl Draw {
             }
         }
 
-        for staging_buffer in staging_buffers {
+        for staging_buffer in one_off_staging_buffers {
             temp_resources.push(TempResource::StagingBuffer(staging_buffer));
         }
 
@@ -436,9 +567,10 @@ impl Draw {
             encoder.set_compute_pipeline(self.pipeline.as_ref());
         }
 
+        let pipeline_layout = self.pipeline_layout.as_ref();
+        let mut bound_metadata_index = None;
+        let mut bound_dst_index = None;
         for batch in batches.values() {
-            let pipeline_layout = self.pipeline_layout.as_ref();
-
             let metadata_start =
                 (batch.metadata_buffer_offset / size_of::<MetadataEntry>() as u64) as u32;
             let metadata_count = batch.entries.len() as u32;
@@ -446,10 +578,13 @@ impl Draw {
                 encoder.set_immediates(pipeline_layout, 0, &[metadata_start, metadata_count]);
             }
 
-            let metadata_bind_group =
-                resources.get_metadata_bind_group(batch.metadata_resource_index);
-            unsafe {
-                encoder.set_bind_group(pipeline_layout, 0, metadata_bind_group, &[]);
+            if bound_metadata_index != Some(batch.metadata_resource_index) {
+                bound_metadata_index = Some(batch.metadata_resource_index);
+                let metadata_bind_group =
+                    resources.get_metadata_bind_group(batch.metadata_resource_index);
+                unsafe {
+                    encoder.set_bind_group(pipeline_layout, 0, metadata_bind_group, &[]);
+                }
             }
 
             // Make sure the indirect buffer is still valid.
@@ -471,9 +606,12 @@ impl Draw {
                 );
             }
 
-            let dst_bind_group = resources.get_dst_bind_group(batch.dst_resource_index);
-            unsafe {
-                encoder.set_bind_group(pipeline_layout, 2, dst_bind_group, &[]);
+            if bound_dst_index != Some(batch.dst_resource_index) {
+                bound_dst_index = Some(batch.dst_resource_index);
+                let dst_bind_group = resources.get_dst_bind_group(batch.dst_resource_index);
+                unsafe {
+                    encoder.set_bind_group(pipeline_layout, 2, dst_bind_group, &[]);
+                }
             }
 
             unsafe {
@@ -515,6 +653,7 @@ impl Draw {
 
             free_indirect_entries,
             free_metadata_entries,
+            free_staging_entries,
         } = self;
 
         for entry in free_indirect_entries.into_inner().drain(..) {
@@ -529,6 +668,10 @@ impl Draw {
                 device.destroy_bind_group(entry.bind_group);
                 device.destroy_buffer(entry.buffer);
             }
+        }
+
+        for entry in free_staging_entries.into_inner().drain(..) {
+            entry.dispose(device);
         }
 
         unsafe {
@@ -747,6 +890,33 @@ fn calculate_src_offsets(
 }
 
 #[derive(Debug)]
+struct StagingEntry {
+    raw: Box<dyn hal::DynBuffer>,
+    ptr: NonNull<u8>,
+    is_coherent: bool,
+}
+
+unsafe impl Send for StagingEntry {}
+unsafe impl Sync for StagingEntry {}
+
+impl StagingEntry {
+    fn dispose(self, device: &dyn hal::DynDevice) {
+        unsafe {
+            device.unmap_buffer(self.raw.as_ref());
+            device.destroy_buffer(self.raw);
+        }
+    }
+}
+
+#[derive(Debug)]
+struct StagingEntryInUse {
+    entry: StagingEntry,
+    cursor: u64,
+    barrier_recorded: bool,
+    dirty: bool,
+}
+
+#[derive(Debug)]
 struct BufferPoolEntry {
     buffer: Box<dyn hal::DynBuffer>,
     bind_group: Box<dyn hal::DynBindGroup>,
@@ -800,6 +970,8 @@ pub(crate) struct DrawResources {
     device: Arc<Device>,
     dst_entries: Vec<BufferPoolEntry>,
     metadata_entries: Vec<BufferPoolEntry>,
+    staging_entries: Vec<StagingEntryInUse>,
+    current_staging_entry: Option<usize>,
 }
 
 impl Drop for DrawResources {
@@ -808,6 +980,10 @@ impl Drop for DrawResources {
             let indirect_draw_validation = &indirect_validation.draw;
             indirect_draw_validation.release_dst_entries(self.dst_entries.drain(..));
             indirect_draw_validation.release_metadata_entries(self.metadata_entries.drain(..));
+            indirect_draw_validation.release_staging_entries(
+                self.device.raw(),
+                self.staging_entries.drain(..).map(|used| used.entry),
+            );
         }
     }
 }
@@ -818,6 +994,8 @@ impl DrawResources {
             device,
             dst_entries: Vec::new(),
             metadata_entries: Vec::new(),
+            staging_entries: Vec::new(),
+            current_staging_entry: None,
         }
     }
 
@@ -861,20 +1039,49 @@ impl DrawResources {
 
     fn get_metadata_subrange(
         &mut self,
+        draw: &Draw,
         size: u64,
         current_entry: &mut Option<CurrentEntry>,
     ) -> Result<(usize, u64), DeviceError> {
-        let indirect_draw_validation = &self.device.indirect_validation.as_ref().unwrap().draw;
         let ensure_entry = |index: usize| {
             if self.metadata_entries.len() <= index {
-                let entry = indirect_draw_validation
-                    .acquire_metadata_entry(self.device.raw(), self.device.instance_flags)?;
+                let entry =
+                    draw.acquire_metadata_entry(self.device.raw(), self.device.instance_flags)?;
                 self.metadata_entries.push(entry);
             }
             Ok(())
         };
         let entry_data = Self::get_subrange_impl(ensure_entry, current_entry, size)?;
         Ok((entry_data.index, entry_data.offset))
+    }
+
+    fn get_staging_subrange(
+        &mut self,
+        draw: &Draw,
+        size: u64,
+    ) -> Result<(usize, u64), DeviceError> {
+        debug_assert!(size <= STAGING_CHUNK_SIZE);
+        debug_assert!(size.is_multiple_of(wgt::COPY_BUFFER_ALIGNMENT));
+        if let Some(index) = self.current_staging_entry {
+            let used = &mut self.staging_entries[index];
+            if used.cursor + size <= STAGING_CHUNK_SIZE {
+                let offset = used.cursor;
+                used.cursor += size;
+                used.dirty = true;
+                return Ok((index, offset));
+            }
+        }
+
+        let entry = draw.acquire_staging_entry(&self.device)?;
+        let index = self.staging_entries.len();
+        self.staging_entries.push(StagingEntryInUse {
+            entry,
+            cursor: size,
+            barrier_recorded: false,
+            dirty: true,
+        });
+        self.current_staging_entry = Some(index);
+        Ok((index, 0))
     }
 
     fn get_subrange_impl(
@@ -962,14 +1169,19 @@ impl MetadataEntry {
     }
 }
 
+#[derive(Copy, Clone)]
+enum BatchStagingLocation {
+    Pooled { index: usize, offset: u64 },
+    OneOff { index: usize, offset: u64 },
+}
+
 struct DrawIndirectValidationBatch {
     src_buffer: Arc<crate::resource::Buffer>,
     src_dynamic_offset: u64,
     dst_resource_index: usize,
     entries: Vec<MetadataEntry>,
 
-    staging_buffer_index: usize,
-    staging_buffer_offset: u64,
+    staging_location: BatchStagingLocation,
     metadata_resource_index: usize,
     metadata_buffer_offset: u64,
 }
@@ -1054,8 +1266,10 @@ impl DrawBatcher {
                     entries: vec![entry],
 
                     // these will be initialized once we accumulated all entries for the batch
-                    staging_buffer_index: 0,
-                    staging_buffer_offset: 0,
+                    staging_location: BatchStagingLocation::Pooled {
+                        index: 0,
+                        offset: 0,
+                    },
                     metadata_resource_index: 0,
                     metadata_buffer_offset: 0,
                 });
@@ -1076,6 +1290,380 @@ fn u64_offset_to_u32_offset(offset: u64) -> u32 {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use alloc::string::String;
+    use core::ptr::slice_from_raw_parts;
+    use hal::Instance as _;
+
+    use crate::{
+        indirect_validation::BindGroups,
+        init_tracker::BufferInitTracker,
+        instance::Instance,
+        lock::RwLock,
+        resource::{Buffer, BufferMapState, BufferState, ResourceState, TrackingData},
+        snatch::Snatchable,
+        weak_vec::WeakVec,
+    };
+
+    fn create_test_device_and_draw() -> (Arc<Device>, Arc<crate::device::queue::Queue>, Draw) {
+        let hal_instance = unsafe {
+            <hal::api::Noop as hal::Api>::Instance::init(&hal::InstanceDescriptor {
+                name: "test",
+                flags: wgt::InstanceFlags::default(),
+                memory_budget_thresholds: wgt::MemoryBudgetThresholds::default(),
+                backend_options: wgt::BackendOptions {
+                    noop: wgt::NoopBackendOptions {
+                        enable: true,
+                        features: Some(wgt::Features::empty()),
+                        limits: Some(Limits {
+                            max_storage_buffers_per_shader_stage: 1,
+                            ..Limits::downlevel_defaults()
+                        }),
+                        ..Default::default()
+                    },
+                    ..Default::default()
+                },
+                telemetry: None,
+                display: None,
+            })
+        }
+        .unwrap();
+        let instance =
+            Instance::from_hal_instance::<hal::api::Noop>(String::from("test"), hal_instance);
+        let adapter = instance
+            .request_adapter(&wgt::RequestAdapterOptions::default(), wgt::Backends::NOOP)
+            .unwrap();
+        let (device, queue) = adapter
+            .request_device(&wgt::DeviceDescriptor {
+                required_limits: Limits {
+                    max_storage_buffers_per_shader_stage: 1,
+                    ..Limits::downlevel_defaults()
+                },
+                ..Default::default()
+            })
+            .unwrap();
+
+        let draw = Draw {
+            module: Box::new(hal::noop::Resource),
+            metadata_bind_group_layout: Box::new(hal::noop::Resource),
+            src_bind_group_layout: Box::new(hal::noop::Resource),
+            dst_bind_group_layout: Box::new(hal::noop::Resource),
+            pipeline_layout: Box::new(hal::noop::Resource),
+            pipeline: Box::new(hal::noop::Resource),
+            free_indirect_entries: Mutex::new(rank::BUFFER_POOL, Vec::new()),
+            free_metadata_entries: Mutex::new(rank::BUFFER_POOL, Vec::new()),
+            free_staging_entries: Mutex::new(rank::BUFFER_POOL, Vec::new()),
+        };
+
+        (device, queue, draw)
+    }
+
+    fn create_test_indirect_buffer(device: &Arc<Device>, size: u64) -> Arc<Buffer> {
+        let (raw, _) = unsafe {
+            device.raw().create_buffer(&hal::BufferDescriptor {
+                label: None,
+                size,
+                usage: wgt::BufferUses::INDIRECT | wgt::BufferUses::STORAGE_READ_ONLY,
+                memory_flags: hal::MemoryFlags::empty(),
+            })
+        }
+        .unwrap();
+        Arc::new(Buffer {
+            state: ResourceState::Valid(BufferState {
+                raw: Snatchable::new(raw),
+            }),
+            device: device.clone(),
+            usage: wgt::BufferUsages::INDIRECT,
+            size,
+            initialization_status: RwLock::new(
+                rank::BUFFER_INITIALIZATION_STATUS,
+                BufferInitTracker::new(size),
+            ),
+            map_state: Arc::new(RwLock::new(rank::BUFFER_MAP_STATE, BufferMapState::Idle)),
+            label: String::new(),
+            tracking_data: TrackingData::new(device.tracker_indices.buffers.clone()),
+            bind_groups: Mutex::new(rank::BUFFER_BIND_GROUPS, WeakVec::new()),
+            timestamp_normalization_bind_group: Snatchable::empty(),
+            indirect_validation_bind_groups: Snatchable::new(BindGroups {
+                dispatch: Box::new(hal::noop::Resource),
+                draw: Box::new(hal::noop::Resource),
+            }),
+        })
+    }
+
+    fn make_batcher(
+        draw: &Draw,
+        device: &Arc<Device>,
+        resources: &mut DrawResources,
+        src_buffer: &Arc<Buffer>,
+        batches_spec: &[(u64, usize, u32)],
+    ) -> DrawBatcher {
+        let mut batcher = DrawBatcher::new();
+        for &(src_dynamic_offset, dst_resource_index, entry_count) in batches_spec {
+            while resources.dst_entries.len() <= dst_resource_index {
+                let entry = draw
+                    .acquire_dst_entry(device.raw(), device.instance_flags)
+                    .unwrap();
+                resources.dst_entries.push(entry);
+            }
+            let entries = (0..entry_count)
+                .map(|i| MetadataEntry {
+                    src_offset: i,
+                    dst_offset: i * 4,
+                    vertex_or_index_limit: 100 + i,
+                    instance_limit: 10 + i,
+                })
+                .collect();
+            batcher.batches.insert(
+                (
+                    src_buffer.tracker_index(),
+                    src_dynamic_offset,
+                    dst_resource_index,
+                ),
+                DrawIndirectValidationBatch {
+                    src_buffer: src_buffer.clone(),
+                    src_dynamic_offset,
+                    dst_resource_index,
+                    entries,
+                    staging_location: BatchStagingLocation::Pooled {
+                        index: 0,
+                        offset: 0,
+                    },
+                    metadata_resource_index: 0,
+                    metadata_buffer_offset: 0,
+                },
+            );
+        }
+        batcher
+    }
+
+    fn read_metadata_words(
+        device: &Device,
+        resources: &DrawResources,
+        index: usize,
+        byte_offset: u64,
+        byte_len: u64,
+    ) -> Vec<u32> {
+        let buffer = resources.get_metadata_buffer(index);
+        let mapping = unsafe {
+            device
+                .raw()
+                .map_buffer(buffer, byte_offset..byte_offset + byte_len)
+        }
+        .unwrap();
+        let bytes = unsafe { &*slice_from_raw_parts(mapping.ptr.as_ptr(), byte_len as usize) };
+        let words = bytes
+            .chunks_exact(4)
+            .map(|c| u32::from_ne_bytes(c.try_into().unwrap()))
+            .collect();
+        unsafe { device.raw().unmap_buffer(buffer) };
+        words
+    }
+
+    fn release_all_resources(device: &Device, draw: &Draw, resources: &mut DrawResources) {
+        draw.release_dst_entries(resources.dst_entries.drain(..));
+        draw.release_metadata_entries(resources.metadata_entries.drain(..));
+        draw.release_staging_entries(
+            device.raw(),
+            resources.staging_entries.drain(..).map(|used| used.entry),
+        );
+        resources.current_staging_entry = None;
+    }
+
+    #[test]
+    fn pooled_staging_reused_across_submissions_and_multipass() {
+        let (device, queue, draw) = create_test_device_and_draw();
+        let src_buffer = create_test_indirect_buffer(&device, 4096);
+
+        let mut encoder = device
+            .command_allocator
+            .acquire_encoder(device.raw(), queue.raw())
+            .unwrap();
+
+        let mut resources = DrawResources::new(device.clone());
+        let mut temp_resources = Vec::new();
+        {
+            let snatch_guard = device.snatchable_lock.read();
+
+            unsafe { encoder.begin_encoding(None) }.unwrap();
+            let batcher1 = make_batcher(&draw, &device, &mut resources, &src_buffer, &[(0, 0, 2)]);
+            draw.inject_validation_pass(
+                &device,
+                &snatch_guard,
+                &mut resources,
+                &mut temp_resources,
+                encoder.as_mut(),
+                batcher1,
+            )
+            .unwrap();
+            let cmd1 = unsafe { encoder.end_encoding() }.unwrap();
+
+            unsafe { encoder.begin_encoding(None) }.unwrap();
+            let batcher2 =
+                make_batcher(&draw, &device, &mut resources, &src_buffer, &[(256, 0, 3)]);
+            draw.inject_validation_pass(
+                &device,
+                &snatch_guard,
+                &mut resources,
+                &mut temp_resources,
+                encoder.as_mut(),
+                batcher2,
+            )
+            .unwrap();
+            let cmd2 = unsafe { encoder.end_encoding() }.unwrap();
+
+            assert!(
+                temp_resources.is_empty(),
+                "pooled staging path must not allocate TempResource::StagingBuffer"
+            );
+            assert_eq!(resources.staging_entries.len(), 1);
+            assert_eq!(
+                resources.staging_entries[0].cursor,
+                5 * size_of::<MetadataEntry>() as u64
+            );
+            assert!(resources.staging_entries[0].barrier_recorded);
+
+            unsafe {
+                queue
+                    .raw()
+                    .submit(&[cmd1.as_ref()], &[], (device.fence.as_ref(), 1))
+            }
+            .unwrap();
+            assert_eq!(
+                read_metadata_words(&device, &resources, 0, 0, 2 * 16),
+                vec![0, 0, 100, 10, 1, 4, 101, 11]
+            );
+
+            unsafe {
+                queue
+                    .raw()
+                    .submit(&[cmd2.as_ref()], &[], (device.fence.as_ref(), 2))
+            }
+            .unwrap();
+            assert_eq!(
+                read_metadata_words(&device, &resources, 0, 0, 3 * 16),
+                vec![0, 0, 100, 10, 1, 4, 101, 11, 2, 8, 102, 12]
+            );
+
+            unsafe { encoder.reset_all(vec![cmd1, cmd2]) };
+        }
+
+        release_all_resources(&device, &draw, &mut resources);
+        assert_eq!(draw.free_staging_entries.lock().len(), 1);
+
+        let mut resources2 = DrawResources::new(device.clone());
+        {
+            let snatch_guard = device.snatchable_lock.read();
+            unsafe { encoder.begin_encoding(None) }.unwrap();
+            let batcher = make_batcher(&draw, &device, &mut resources2, &src_buffer, &[(0, 0, 1)]);
+            draw.inject_validation_pass(
+                &device,
+                &snatch_guard,
+                &mut resources2,
+                &mut temp_resources,
+                encoder.as_mut(),
+                batcher,
+            )
+            .unwrap();
+            let cmd = unsafe { encoder.end_encoding() }.unwrap();
+
+            assert!(temp_resources.is_empty());
+            assert_eq!(draw.free_staging_entries.lock().len(), 0);
+            assert_eq!(resources2.staging_entries.len(), 1);
+            assert!(!resources2.staging_entries[0].dirty);
+            assert!(resources2.staging_entries[0].barrier_recorded);
+
+            unsafe {
+                queue
+                    .raw()
+                    .submit(&[cmd.as_ref()], &[], (device.fence.as_ref(), 3))
+            }
+            .unwrap();
+            assert_eq!(
+                read_metadata_words(&device, &resources2, 0, 0, 16),
+                vec![0, 0, 100, 10]
+            );
+
+            unsafe { encoder.reset_all(vec![cmd]) };
+        }
+
+        release_all_resources(&device, &draw, &mut resources2);
+        assert_eq!(draw.free_staging_entries.lock().len(), 1);
+
+        device.command_allocator.release_encoder(encoder);
+        draw.dispose(device.raw());
+    }
+
+    #[test]
+    fn staging_chunk_rollover_oversized_fallback_and_pool_cap() {
+        let (device, queue, draw) = create_test_device_and_draw();
+        let src_buffer = create_test_indirect_buffer(&device, 4096);
+
+        let mut encoder = device
+            .command_allocator
+            .acquire_encoder(device.raw(), queue.raw())
+            .unwrap();
+        let mut resources = DrawResources::new(device.clone());
+        let mut temp_resources = Vec::new();
+
+        {
+            let snatch_guard = device.snatchable_lock.read();
+
+            unsafe { encoder.begin_encoding(None) }.unwrap();
+            let batcher = make_batcher(
+                &draw,
+                &device,
+                &mut resources,
+                &src_buffer,
+                &[(0, 0, 3000), (256, 0, 3000)],
+            );
+            draw.inject_validation_pass(
+                &device,
+                &snatch_guard,
+                &mut resources,
+                &mut temp_resources,
+                encoder.as_mut(),
+                batcher,
+            )
+            .unwrap();
+            let cmd1 = unsafe { encoder.end_encoding() }.unwrap();
+            assert!(temp_resources.is_empty());
+            assert_eq!(resources.staging_entries.len(), 2);
+
+            unsafe { encoder.begin_encoding(None) }.unwrap();
+            let batcher_large =
+                make_batcher(&draw, &device, &mut resources, &src_buffer, &[(0, 0, 4097)]);
+            draw.inject_validation_pass(
+                &device,
+                &snatch_guard,
+                &mut resources,
+                &mut temp_resources,
+                encoder.as_mut(),
+                batcher_large,
+            )
+            .unwrap();
+            let cmd2 = unsafe { encoder.end_encoding() }.unwrap();
+            assert_eq!(temp_resources.len(), 1);
+            assert!(matches!(temp_resources[0], TempResource::StagingBuffer(_)));
+            assert_eq!(resources.staging_entries.len(), 2);
+
+            unsafe { encoder.reset_all(vec![cmd1, cmd2]) };
+        }
+        temp_resources.clear();
+        release_all_resources(&device, &draw, &mut resources);
+
+        let mut extra = Vec::new();
+        for _ in 0..(MAX_FREE_STAGING_ENTRIES + 4) {
+            extra.push(draw.acquire_staging_entry(&device).unwrap());
+        }
+        draw.release_staging_entries(device.raw(), extra.into_iter());
+        assert_eq!(
+            draw.free_staging_entries.lock().len(),
+            MAX_FREE_STAGING_ENTRIES
+        );
+
+        device.command_allocator.release_encoder(encoder);
+        draw.dispose(device.raw());
+    }
 
     #[test]
     fn calculate_src_offsets_test() {
