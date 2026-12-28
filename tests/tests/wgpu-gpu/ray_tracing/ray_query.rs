@@ -1,8 +1,12 @@
 use wgpu::{
-    AccelerationStructureFlags, BindGroupDescriptor, BindGroupEntry, BufferAddress,
-    BufferDescriptor, BufferUsages, CommandEncoderDescriptor, ComputePassDescriptor,
-    ComputePipelineDescriptor, Features, Limits, PipelineCompilationOptions, PollType,
-    ShaderModuleDescriptor,
+    util::{BufferInitDescriptor, DeviceExt},
+    AccelerationStructureFlags, AccelerationStructureGeometryFlags,
+    AccelerationStructureUpdateMode, BindGroupDescriptor, BindGroupEntry,
+    BlasAABBGeometrySizeDescriptor, BlasAabbGeometry, BlasBuildEntry, BlasGeometries,
+    BlasGeometrySizeDescriptors, BufferAddress, BufferDescriptor, BufferUsages,
+    CommandEncoderDescriptor, ComputePassDescriptor, ComputePipelineDescriptor,
+    CreateBlasDescriptor, CreateTlasDescriptor, Features, Limits, PipelineCompilationOptions,
+    PollType, ShaderModuleDescriptor, Tlas, TlasInstance,
 };
 
 use wgpu_test::{
@@ -12,10 +16,8 @@ use wgpu_test::{
 
 use crate::ray_tracing::AsBuildContext;
 
-/// Runs a test on `source`. This expects a acceleration structure to be
-/// defined in binding 0 and an output buffer in binding 1 (both group 0).
-/// The shader must contain a entrypoint called 'main' which is a compute
-/// entry point. Runs the test and expects a 1 returned in the output buffer.
+/// Runs a test on `source`, in a scene that holds [`super::Z_TRIANGLE`]. See
+/// [`run_shader`] for what the shader must contain.
 fn ray_query_test(ctx: TestingContext, source: &str) {
     let as_ctx = AsBuildContext::with_vertices(
         &ctx,
@@ -34,6 +36,14 @@ fn ray_query_test(ctx: TestingContext, source: &str) {
 
     ctx.queue.submit([encoder.finish()]);
 
+    run_shader(&ctx, &as_ctx.tlas, source);
+}
+
+/// Runs a test on `source`. This expects a acceleration structure to be
+/// defined in binding 0 and an output buffer in binding 1 (both group 0).
+/// The shader must contain a entrypoint called 'main' which is a compute
+/// entry point. Runs the test and expects a 1 returned in the output buffer.
+fn run_shader(ctx: &TestingContext, tlas: &Tlas, source: &str) {
     let src = ctx.device.create_shader_module(ShaderModuleDescriptor {
         label: Some("test shader"),
         source: wgpu::ShaderSource::Wgsl(std::borrow::Cow::Borrowed(source)),
@@ -69,7 +79,7 @@ fn ray_query_test(ctx: TestingContext, source: &str) {
         entries: &[
             BindGroupEntry {
                 binding: 0,
-                resource: as_ctx.tlas.as_binding(),
+                resource: tlas.as_binding(),
             },
             BindGroupEntry {
                 binding: 1,
@@ -120,6 +130,7 @@ fn ray_query_test(ctx: TestingContext, source: &str) {
 pub fn all_tests(tests: &mut Vec<GpuTestInitializer>) {
     tests.push(BASIC);
     tests.push(REINITIALIZE);
+    tests.push(SKIP_FLAGS);
 }
 
 #[apply(gpu_test!)]
@@ -230,5 +241,118 @@ fn reinitialize(ctx: TestingContext) {
         out = u32(miss_valid && hit_valid);
     }
     "
+    );
+}
+
+#[apply(gpu_test!)]
+static SKIP_FLAGS: GpuTestConfiguration = GpuTestConfiguration::new()
+    .parameters(
+        TestParameters::default()
+            .features(Features::EXPERIMENTAL_RAY_QUERY)
+            .limits(Limits::defaults().using_minimum_supported_acceleration_structure_values())
+            .disable_mtl_shader_validation()
+            // Simple builds like this are likely to be affected by https://github.com/gfx-rs/wgpu/issues/9215
+            .expect_fail(FailureCase::backend(wgpu::Backends::METAL).flaky()),
+    )
+    .run_sync(skip_flags);
+
+// test that RAY_FLAG_SKIP_TRIANGLES and RAY_FLAG_SKIP_AABBS each leave out one kind of
+// geometry, in a scene that has both
+fn skip_flags(ctx: TestingContext) {
+    let triangle = AsBuildContext::with_vertices(
+        &ctx,
+        super::Z_TRIANGLE,
+        AccelerationStructureFlags::empty(),
+        AccelerationStructureFlags::empty(),
+    );
+
+    // In front of the triangle, so that a hit on the triangle cannot hide it.
+    let aabb_buffer = ctx.device.create_buffer_init(&BufferInitDescriptor {
+        label: None,
+        contents: bytemuck::cast_slice(&[-1.0f32, -1.0, 0.25, 1.0, 1.0, 0.5]),
+        usage: BufferUsages::BLAS_INPUT,
+    });
+    let aabb_size = BlasAABBGeometrySizeDescriptor {
+        primitive_count: 1,
+        flags: AccelerationStructureGeometryFlags::empty(),
+    };
+    let aabb_blas = ctx.device.create_blas(
+        &CreateBlasDescriptor {
+            label: Some("AABB BLAS"),
+            flags: AccelerationStructureFlags::PREFER_FAST_TRACE,
+            update_mode: AccelerationStructureUpdateMode::Build,
+        },
+        BlasGeometrySizeDescriptors::AABBs {
+            descriptors: vec![aabb_size.clone()],
+        },
+    );
+
+    let mut tlas = ctx.device.create_tlas(&CreateTlasDescriptor {
+        label: Some("TLAS"),
+        max_instances: 2,
+        flags: AccelerationStructureFlags::PREFER_FAST_TRACE,
+        update_mode: AccelerationStructureUpdateMode::Build,
+    });
+    tlas[0] = Some(TlasInstance::from_blas_untransformed(&triangle.blas));
+    tlas[1] = Some(TlasInstance::from_blas_untransformed(&aabb_blas));
+
+    let mut encoder = ctx
+        .device
+        .create_command_encoder(&CommandEncoderDescriptor {
+            label: Some("Acceleration structure build"),
+        });
+    encoder.build_acceleration_structures(
+        [
+            &triangle.blas_build_entry(),
+            &BlasBuildEntry {
+                blas: &aabb_blas,
+                geometry: BlasGeometries::AabbGeometries(vec![BlasAabbGeometry {
+                    size: &aabb_size,
+                    stride: size_of::<[f32; 6]>() as BufferAddress,
+                    aabb_buffer: &aabb_buffer,
+                    primitive_offset: 0,
+                }]),
+            },
+        ],
+        [&tlas],
+    );
+    ctx.queue.submit([encoder.finish()]);
+
+    run_shader(
+        &ctx,
+        &tlas,
+        "
+    enable wgpu_ray_query;
+
+    @group(0) @binding(0)
+    var acc_struct: acceleration_structure;
+
+    @group(0) @binding(1)
+    var<storage, read_write> out: u32;
+
+    // Whether a ray finds the triangle (x) and the AABB (y).
+    fn finds(flags: u32) -> vec2<bool> {
+        var rq: ray_query;
+        var aabb = false;
+
+        rayQueryInitialize(&rq, acc_struct, RayDesc(RAY_FLAG_FORCE_OPAQUE | flags, 0xFFu, 0.001, 100000.0, vec3f(0.0, 0.0, 0.0), vec3f(0.0, 0.0, 1.0)));
+        while rayQueryProceed(&rq) {
+            if rayQueryGetCandidateIntersection(&rq).kind == RAY_QUERY_INTERSECTION_AABB {
+                aabb = true;
+            }
+        }
+        return vec2(rayQueryGetCommittedIntersection(&rq).kind == RAY_QUERY_INTERSECTION_TRIANGLE, aabb);
+    }
+
+    @compute
+    @workgroup_size(1)
+    fn main() {
+        let both = all(finds(RAY_FLAG_NONE) == vec2(true, true));
+        let only_aabb = all(finds(RAY_FLAG_SKIP_TRIANGLES) == vec2(false, true));
+        let only_triangle = all(finds(RAY_FLAG_SKIP_AABBS) == vec2(true, false));
+
+        out = u32(both && only_aabb && only_triangle);
+    }
+    ",
     );
 }
