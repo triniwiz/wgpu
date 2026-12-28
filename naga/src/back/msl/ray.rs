@@ -304,6 +304,19 @@ impl<W: Write> Writer<W> {
                     }
                 }
                 {
+                    // Determine whether to skip a kind of geometry
+                    let f_triangles = back::RayFlag::SKIP_TRIANGLES.bits();
+                    let f_aabbs = back::RayFlag::SKIP_AABBS.bits();
+                    writeln!(
+                        self.out,
+                        "{inner_level}params.set_geometry_cull_mode(
+{inner_level}    (desc.flags & {f_triangles}) != 0 ? {RT_NAMESPACE}::geometry_cull_mode::triangle : (
+{inner_level}        (desc.flags & {f_aabbs}) != 0 ? {RT_NAMESPACE}::geometry_cull_mode::bounding_box : {RT_NAMESPACE}::geometry_cull_mode::none
+{inner_level}    )
+{inner_level});"
+                    )?;
+                }
+                {
                     let flag = back::RayFlag::TERMINATE_ON_FIRST_HIT.bits();
                     writeln!(
                         self.out,

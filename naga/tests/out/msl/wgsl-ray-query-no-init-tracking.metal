@@ -74,6 +74,11 @@ RayIntersection query_loop(
                 (desc.flags & 2) != 0 ? metal::raytracing::forced_opacity::non_opaque : metal::raytracing::forced_opacity::none
             )
         );
+        params.set_geometry_cull_mode(
+            (desc.flags & 256) != 0 ? metal::raytracing::geometry_cull_mode::triangle : (
+                (desc.flags & 512) != 0 ? metal::raytracing::geometry_cull_mode::bounding_box : metal::raytracing::geometry_cull_mode::none
+            )
+        );
         params.accept_any_intersection((desc.flags & 4) != 0);
         metal::raytracing::ray ray = metal::raytracing::ray(desc.origin, desc.dir, desc.tmin, desc.tmax);
         rq_1.reset(ray,acs, desc.cull_mask, params);
@@ -156,6 +161,11 @@ RayIntersection ray_query_get_intersection_false(metal::raytracing::intersection
         params.force_opacity(
             (desc.flags & 1) != 0 ? metal::raytracing::forced_opacity::opaque : (
                 (desc.flags & 2) != 0 ? metal::raytracing::forced_opacity::non_opaque : metal::raytracing::forced_opacity::none
+            )
+        );
+        params.set_geometry_cull_mode(
+            (desc.flags & 256) != 0 ? metal::raytracing::geometry_cull_mode::triangle : (
+                (desc.flags & 512) != 0 ? metal::raytracing::geometry_cull_mode::bounding_box : metal::raytracing::geometry_cull_mode::none
             )
         );
         params.accept_any_intersection((desc.flags & 4) != 0);
