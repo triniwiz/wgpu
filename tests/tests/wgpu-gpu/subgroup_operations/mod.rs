@@ -10,7 +10,7 @@ pub fn all_tests(vec: &mut Vec<GpuTestInitializer>) {
 }
 
 const THREAD_COUNT: u64 = 128;
-const TEST_COUNT: u32 = 37;
+const TEST_COUNT: u32 = 38;
 const UPPER_LANES_TEST_COUNT: u32 = 14;
 
 #[apply(gpu_test!)]

@@ -1,3 +1,5 @@
+enable subgroups;
+
 struct Output {
     result: u32,
 }

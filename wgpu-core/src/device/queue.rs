@@ -2699,10 +2699,8 @@ mod tests {
             })
         }
         .unwrap();
-        let instance = Instance::from_hal_instance::<hal::api::Noop>(
-            String::from("test"),
-            hal_instance,
-        );
+        let instance =
+            Instance::from_hal_instance::<hal::api::Noop>(String::from("test"), hal_instance);
         let adapter = instance
             .request_adapter(&wgt::RequestAdapterOptions::default(), wgt::Backends::NOOP)
             .unwrap();

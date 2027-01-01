@@ -1,3 +1,5 @@
+enable subgroups;
+
 struct type_1 {
     member: u32,
 }

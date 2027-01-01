@@ -1051,6 +1051,23 @@ impl crate::Module {
             })
     }
 
+    /// Whether any function or entry point performs a subgroup or quad operation.
+    ///
+    /// This doesn't look for the subgroup built-in values or subgroup barriers.
+    pub fn uses_subgroup_operations(&self) -> bool {
+        let functions = self.functions.iter().map(|(_, f)| f);
+        let entry_points = self.entry_points.iter().map(|ep| &ep.function);
+        functions.chain(entry_points).any(|func| {
+            func.expressions.iter().any(|(_, expr)| {
+                matches!(
+                    *expr,
+                    crate::Expression::SubgroupBallotResult
+                        | crate::Expression::SubgroupOperationResult { .. }
+                )
+            })
+        })
+    }
+
     pub fn uses_ray_tracing(&self, ep_index: Option<usize>) -> RayTracingUses {
         let mut uses = RayTracingUses::default();
         // Whether this uses ray tracing (unknown whether the usage is pipelines or ray queries).

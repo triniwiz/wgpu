@@ -301,6 +301,7 @@ impl<W: Write> Writer<W> {
             per_vertex: bool,
             binding_array: bool,
             debug_printf: bool,
+            subgroups: bool,
         }
         let mut needed = RequiredEnabled {
             mesh_shaders: module.uses_mesh_shaders(),
@@ -333,6 +334,12 @@ impl<W: Write> Writer<W> {
                 needed.per_vertex = true;
             }
             crate::Binding::BuiltIn(crate::BuiltIn::DrawIndex) => needed.draw_index = true,
+            crate::Binding::BuiltIn(
+                crate::BuiltIn::NumSubgroups
+                | crate::BuiltIn::SubgroupId
+                | crate::BuiltIn::SubgroupSize
+                | crate::BuiltIn::SubgroupInvocationId,
+            ) => needed.subgroups = true,
             crate::Binding::BuiltIn(
                 crate::BuiltIn::RayInvocationId
                 | crate::BuiltIn::NumRayInvocations
@@ -440,6 +447,7 @@ impl<W: Write> Writer<W> {
 
         needed.debug_printf = module.uses_debug_printf();
         needed.int64 |= module.uses_int64_literals();
+        needed.subgroups |= module.uses_subgroup_operations();
 
         // Write required declarations
         let mut any_written = false;
@@ -501,6 +509,10 @@ impl<W: Write> Writer<W> {
         }
         if needed.debug_printf {
             writeln!(self.out, "enable wgpu_debug_printf;")?;
+            any_written = true;
+        }
+        if needed.subgroups {
+            writeln!(self.out, "enable subgroups;")?;
             any_written = true;
         }
         if any_written {

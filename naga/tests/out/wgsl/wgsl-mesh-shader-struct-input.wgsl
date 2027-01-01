@@ -1,4 +1,5 @@
 enable wgpu_mesh_shader;
+enable subgroups;
 
 struct TaskPayload {
     group: u32,

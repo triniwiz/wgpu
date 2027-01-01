@@ -1,3 +1,5 @@
+enable subgroups;
+
 @group(0)
 @binding(0)
 var<storage, read_write> storage_buffer: array<vec2<u32>>;
@@ -158,8 +160,10 @@ fn main(
     add_result_to_mask(&passed, 34u, quadBroadcast(quadBroadcast(subgroup_invocation_id, 3u) ^ quadSwapDiagonal(subgroup_invocation_id), 0u) == 0u);
     add_result_to_mask(&passed, 35u, quadSwapX(quadSwapY(subgroup_invocation_id)) == quadSwapDiagonal(subgroup_invocation_id));
 
+    add_result_to_mask(&passed, 36u, subgroupElect() == (subgroup_invocation_id == 0u));
+
     // Keep this test last, verify we are still convergent after running other tests
-    add_result_to_mask(&passed, 36u, subgroupAdd(1u) == subgroup_size);
+    add_result_to_mask(&passed, 37u, subgroupAdd(1u) == subgroup_size);
 
     // Increment TEST_COUNT in subgroup_operations/mod.rs if adding more tests
 

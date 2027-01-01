@@ -31,6 +31,7 @@ pub(crate) struct EnableExtensions {
     per_vertex: bool,
     wgpu_binding_array: bool,
     debug_printf: bool,
+    subgroups: bool,
 }
 
 impl EnableExtensions {
@@ -53,6 +54,7 @@ impl EnableExtensions {
             wgpu_binding_array: false,
             debug_printf: false,
             wgpu_f64: false,
+            subgroups: false,
         }
     }
 
@@ -82,6 +84,7 @@ impl EnableExtensions {
             ImplementedEnableExtension::WgpuBindingArray => &mut self.wgpu_binding_array,
             ImplementedEnableExtension::WgpuDebugPrintf => &mut self.debug_printf,
             ImplementedEnableExtension::WgpuF64 => &mut self.wgpu_f64,
+            ImplementedEnableExtension::Subgroups => &mut self.subgroups,
         };
         *field = true;
     }
@@ -110,6 +113,7 @@ impl EnableExtensions {
             ImplementedEnableExtension::WgpuPerVertex => self.per_vertex,
             ImplementedEnableExtension::WgpuBindingArray => self.wgpu_binding_array,
             ImplementedEnableExtension::WgpuDebugPrintf => self.debug_printf,
+            ImplementedEnableExtension::Subgroups => self.subgroups,
         }
     }
 
@@ -192,7 +196,7 @@ impl EnableExtension {
             Self::COOPERATIVE_MATRIX => {
                 Self::Implemented(ImplementedEnableExtension::WgpuCooperativeMatrix)
             }
-            Self::SUBGROUPS => Self::Unimplemented(UnimplementedEnableExtension::Subgroups),
+            Self::SUBGROUPS => Self::Implemented(ImplementedEnableExtension::Subgroups),
             Self::DRAW_INDEX => Self::Implemented(ImplementedEnableExtension::DrawIndex),
             Self::PRIMITIVE_INDEX => Self::Implemented(ImplementedEnableExtension::PrimitiveIndex),
             Self::PER_VERTEX => Self::Implemented(ImplementedEnableExtension::WgpuPerVertex),
@@ -230,10 +234,9 @@ impl EnableExtension {
                 ImplementedEnableExtension::WgpuInt16 => Self::INT16,
                 ImplementedEnableExtension::WgpuInt64 => Self::INT64,
                 ImplementedEnableExtension::WgpuDebugPrintf => Self::DEBUG_PRINTF,
+                ImplementedEnableExtension::Subgroups => Self::SUBGROUPS,
             },
-            Self::Unimplemented(kind) => match kind {
-                UnimplementedEnableExtension::Subgroups => Self::SUBGROUPS,
-            },
+            Self::Unimplemented(kind) => match kind {},
         }
     }
 }
@@ -295,6 +298,14 @@ pub enum ImplementedEnableExtension {
     WgpuInt64,
     /// Enables the `wgpu_debug_printf` extension, allows using `debugPrintf`, native only.
     WgpuDebugPrintf,
+    /// Enables the subgroup and quad built-in functions and values.
+    ///
+    /// Naga also accepts them without this extension.
+    ///
+    /// In the WGSL standard, this corresponds to [`enable subgroups;`].
+    ///
+    /// [`enable subgroups;`]: https://www.w3.org/TR/WGSL/#extension-subgroups
+    Subgroups,
 }
 
 impl ImplementedEnableExtension {
@@ -317,6 +328,7 @@ impl ImplementedEnableExtension {
         Self::WgpuInt16,
         Self::WgpuInt64,
         Self::WgpuDebugPrintf,
+        Self::Subgroups,
     ];
 
     /// Returns slice of all variants of [`ImplementedEnableExtension`].
@@ -353,6 +365,7 @@ impl ImplementedEnableExtension {
             Self::WgpuInt16 => C::SHADER_INT16,
             Self::WgpuInt64 => C::SHADER_INT64,
             Self::WgpuDebugPrintf => C::DEBUG_PRINTF,
+            Self::Subgroups => C::SUBGROUP,
         }
     }
 }
@@ -369,19 +382,10 @@ fn test_manual_variants_array_is_correct() {
 
 /// A variant of [`EnableExtension::Unimplemented`].
 #[derive(Clone, Copy, Debug, Hash, Eq, PartialEq)]
-pub enum UnimplementedEnableExtension {
-    /// Enables subgroup built-ins in all languages.
-    ///
-    /// In the WGSL standard, this corresponds to [`enable subgroups;`].
-    ///
-    /// [`enable subgroups;`]: https://www.w3.org/TR/WGSL/#extension-subgroups
-    Subgroups,
-}
+pub enum UnimplementedEnableExtension {}
 
 impl UnimplementedEnableExtension {
     pub(crate) const fn tracking_issue_num(self) -> u16 {
-        match self {
-            Self::Subgroups => 5555,
-        }
+        match self {}
     }
 }

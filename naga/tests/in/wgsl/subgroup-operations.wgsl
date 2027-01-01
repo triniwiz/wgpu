@@ -1,3 +1,5 @@
+enable subgroups;
+
 struct Structure {
     @builtin(num_subgroups) num_subgroups: u32,
     @builtin(subgroup_size) subgroup_size: u32,
@@ -12,6 +14,7 @@ fn main(
     _ = subgroupBallot((subgroup_invocation_id & 1u) == 1u);
     _ = subgroupBallot(true);
 
+    _ = subgroupElect();
     _ = subgroupAll(subgroup_invocation_id != 0u);
     _ = subgroupAny(subgroup_invocation_id == 0u);
     _ = subgroupAdd(subgroup_invocation_id);

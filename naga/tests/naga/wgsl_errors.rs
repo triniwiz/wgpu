@@ -5306,29 +5306,33 @@ fn invalid_clip_distances() {
 }
 
 #[test]
-fn recognized_but_unimplemented_enable_extension() {
-    let extension = naga::front::wgsl::UnimplementedEnableExtension::Subgroups;
-    // NOTE: We match exhaustively here to help maintainers add or remove variants to the above
-    // array.
-    let snapshot = match extension {
-            naga::front::wgsl::UnimplementedEnableExtension::Subgroups => "\
-error: the `subgroups` enable-extension is not yet supported
-  ┌─ wgsl:1:8
-  │
-1 │ enable subgroups;
-  │        ^^^^^^^^^ this enable-extension specifies standard functionality which is not yet implemented in Naga
-  │
-  = note: Let Naga maintainers know that you ran into this at <https://github.com/gfx-rs/wgpu/issues/5555>, so they can prioritize it!
-
-",
-        };
-
-    let shader = {
-        let extension = naga::front::wgsl::EnableExtension::Unimplemented(extension);
-        format!("enable {};", extension.to_ident())
-    };
-
-    check(&shader, snapshot);
+fn subgroup_elect() {
+    let shader = "
+        @compute @workgroup_size(1)
+        fn main() {
+            if subgroupElect() { return; }
+        }
+    ";
+    // The functions are also accepted without the enable-extension.
+    for source in [shader.to_owned(), format!("enable subgroups;{shader}")] {
+        check_one_validation! {
+            &source,
+            Ok(_),
+            naga::valid::Capabilities::SUBGROUP
+        }
+    }
+    check_one_validation! {
+        shader,
+        Err(naga::valid::ValidationError::EntryPoint {
+            source: naga::valid::EntryPointError::Function(
+                naga::valid::FunctionError::MissingCapability(
+                    naga::valid::Capabilities::SUBGROUP
+                )
+            ),
+            ..
+        }),
+        naga::valid::Capabilities::empty()
+    }
 }
 
 #[test]

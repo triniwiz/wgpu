@@ -431,9 +431,10 @@ impl Draw {
             if used.dirty && !used.entry.is_coherent {
                 let range = 0..used.cursor;
                 unsafe {
-                    device
-                        .raw()
-                        .flush_mapped_ranges(used.entry.raw.as_ref(), core::slice::from_ref(&range));
+                    device.raw().flush_mapped_ranges(
+                        used.entry.raw.as_ref(),
+                        core::slice::from_ref(&range),
+                    );
                 }
             }
         }

@@ -3821,6 +3821,42 @@ impl<'source, 'temp> Lowerer<'source, 'temp> {
                     );
                     return Ok(Some((result, MustUse::Yes)));
                 }
+                "subgroupElect" => {
+                    ctx.prepare_args(arguments, 0, function_span).finish()?;
+
+                    // The elected invocation is the one with no active invocations before it.
+                    let one = ctx.append_expression(
+                        ir::Expression::Literal(ir::Literal::U32(1)),
+                        function_span,
+                    )?;
+                    let ty = ctx.register_type(one)?;
+                    let preceding = ctx.interrupt_emitter(
+                        ir::Expression::SubgroupOperationResult { ty },
+                        function_span,
+                    )?;
+                    let rctx = ctx.runtime_expression_ctx(function_span)?;
+                    rctx.block.push(
+                        ir::Statement::SubgroupCollectiveOperation {
+                            op: ir::SubgroupOperation::Add,
+                            collective_op: ir::CollectiveOperation::ExclusiveScan,
+                            argument: one,
+                            result: preceding,
+                        },
+                        function_span,
+                    );
+                    let zero = ctx.append_expression(
+                        ir::Expression::Literal(ir::Literal::U32(0)),
+                        function_span,
+                    )?;
+                    (
+                        ir::Expression::Binary {
+                            op: ir::BinaryOperator::Equal,
+                            left: preceding,
+                            right: zero,
+                        },
+                        MustUse::Yes,
+                    )
+                }
                 "quadSwapX" => {
                     let mut args = ctx.prepare_args(arguments, 1, function_span);
 
