@@ -994,7 +994,8 @@ impl super::CapabilitiesQuery {
             base_vertex_first_instance_drawing: Self::supports_any(
                 device,
                 BASE_VERTEX_FIRST_INSTANCE_SUPPORT,
-            ) || watchos_indirect_drawing,
+            ) || watchos_indirect_drawing
+                || cfg!(target_abi = "sim"),
             dual_source_blending: Self::supports_any(device, DUAL_SOURCE_BLEND_SUPPORT),
             low_power: os_type != super::OsType::Macos || device.isLowPower(),
             headless: os_type == super::OsType::Macos && device.isHeadless(),
