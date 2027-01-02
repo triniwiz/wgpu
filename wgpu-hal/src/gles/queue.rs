@@ -36,7 +36,7 @@ fn get_2d_target(target: u32, array_layer: u32) -> u32 {
     ];
 
     match target {
-        glow::TEXTURE_2D => target,
+        glow::TEXTURE_2D | glow::TEXTURE_2D_MULTISAMPLE => target,
         glow::TEXTURE_CUBE_MAP => CUBEMAP_FACES[array_layer as usize],
         _ => unreachable!(),
     }
@@ -1197,6 +1197,51 @@ impl super::Queue {
                         view,
                         depth_slice,
                         sample_count,
+                    )
+                };
+            }
+            C::BindImplicitDepth {
+                attachment,
+                format,
+                size,
+                sample_count,
+            } => {
+                let size = (size.width, size.height);
+                let mut cached = self.implicit_depth.lock();
+                if !cached.as_ref().is_some_and(|depth| {
+                    depth.format == format
+                        && depth.size == size
+                        && depth.sample_count == sample_count
+                }) {
+                    if let Some(old) = cached.take() {
+                        unsafe { gl.delete_renderbuffer(old.raw) };
+                    }
+                    let raw = unsafe { gl.create_renderbuffer() }.unwrap();
+                    unsafe { gl.bind_renderbuffer(glow::RENDERBUFFER, Some(raw)) };
+                    let storage = self.shared.renderbuffer_storage_multisample_ext.unwrap();
+                    unsafe {
+                        storage(
+                            glow::RENDERBUFFER,
+                            sample_count as i32,
+                            self.shared.describe_texture_format(format).internal,
+                            size.0 as i32,
+                            size.1 as i32,
+                        )
+                    };
+                    unsafe { gl.bind_renderbuffer(glow::RENDERBUFFER, None) };
+                    *cached = Some(super::ImplicitDepth {
+                        raw,
+                        format,
+                        size,
+                        sample_count,
+                    });
+                }
+                unsafe {
+                    gl.framebuffer_renderbuffer(
+                        glow::DRAW_FRAMEBUFFER,
+                        attachment,
+                        glow::RENDERBUFFER,
+                        cached.as_ref().map(|depth| depth.raw),
                     )
                 };
             }

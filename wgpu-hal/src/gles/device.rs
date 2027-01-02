@@ -1296,7 +1296,7 @@ impl crate::Device for super::Device {
                     wgt::TextureSampleType::Float { filterable: false }
                     | wgt::TextureSampleType::Uint
                     | wgt::TextureSampleType::Sint,
-                ) => {
+                ) if desc.sample_count == 1 => {
                     // reset default filtering mode
                     unsafe {
                         gl.tex_parameter_i32(target, glow::TEXTURE_MIN_FILTER, glow::NEAREST as i32)

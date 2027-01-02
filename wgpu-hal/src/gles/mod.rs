@@ -254,6 +254,9 @@ bitflags::bitflags! {
         /// Supports explicit DRM format modifiers via `EGL_EXT_image_dma_buf_import_modifiers`.
         #[cfg(all(unix, native))]
         const EGL_IMAGE_DMA_BUF_IMPORT_MODIFIERS = 1 << 22;
+        /// Supports a multisampled depth buffer next to a color texture that is attached with
+        /// `MULTISAMPLED_RENDER_TO_TEXTURE`.
+        const MULTISAMPLED_RENDER_TO_TEXTURE_DEPTH = 1 << 23;
     }
 }
 
@@ -290,8 +293,18 @@ pub struct TextureFormatDesc {
     pub data_type: u32,
 }
 
+/// `glRenderbufferStorageMultisampleEXT`, which `glow` doesn't expose.
+type RenderbufferStorageMultisampleExt = unsafe extern "system" fn(
+    target: u32,
+    samples: i32,
+    internal_format: u32,
+    width: i32,
+    height: i32,
+);
+
 struct AdapterShared {
     context: AdapterContext,
+    renderbuffer_storage_multisample_ext: Option<RenderbufferStorageMultisampleExt>,
     private_caps: PrivateCapabilities,
     features: wgt::Features,
     limits: wgt::Limits,
@@ -312,6 +325,7 @@ impl fmt::Debug for AdapterShared {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         let Self {
             context: _, // may or may not implement Debug depending on platform
+            renderbuffer_storage_multisample_ext: _,
             private_caps,
             features,
             limits,
@@ -364,12 +378,26 @@ pub struct ShaderClearProgram {
     pub color_uniform_location: glow::UniformLocation,
 }
 
+/// Depth buffer for passes whose color is resolved implicitly.
+///
+/// `GL_EXT_multisampled_render_to_texture` needs all renderbuffers of such a framebuffer to be
+/// allocated with its own function, and their contents are lost after the pass. So it can only
+/// stand in for a depth texture that is neither loaded nor stored.
+#[derive(Debug)]
+struct ImplicitDepth {
+    raw: glow::Renderbuffer,
+    format: wgt::TextureFormat,
+    size: (u32, u32),
+    sample_count: u32,
+}
+
 #[derive(Debug)]
 pub struct Queue {
     shared: Arc<AdapterShared>,
     features: wgt::Features,
     draw_fbo: glow::Framebuffer,
     copy_fbo: glow::Framebuffer,
+    implicit_depth: Mutex<Option<ImplicitDepth>>,
     /// Shader program used to clear the screen for [`Workarounds::MESA_I915_SRGB_SHADER_CLEAR`]
     /// devices.
     shader_clear_program: Option<ShaderClearProgram>,
@@ -386,6 +414,9 @@ impl Drop for Queue {
         let gl = &self.shared.context.lock();
         unsafe { gl.delete_framebuffer(self.draw_fbo) };
         unsafe { gl.delete_framebuffer(self.copy_fbo) };
+        if let Some(depth) = self.implicit_depth.lock().take() {
+            unsafe { gl.delete_renderbuffer(depth.raw) };
+        }
         unsafe { gl.delete_buffer(self.zero_buffer) };
     }
 }
@@ -523,6 +554,9 @@ impl Texture {
 
     /// Returns the GL texture bind target for a texture descriptor.
     fn get_info_from_desc(desc: &TextureDescriptor) -> u32 {
+        if desc.sample_count > 1 {
+            return glow::TEXTURE_2D_MULTISAMPLE;
+        }
         Self::target_for_view_dimension(
             desc.texture_binding_view_dimension
                 .expect("GLES requires a texture binding view dimension"),
@@ -967,6 +1001,12 @@ enum Command {
         attachment: u32,
         view: TextureView,
         depth_slice: Option<u32>,
+        sample_count: u32,
+    },
+    BindImplicitDepth {
+        attachment: u32,
+        format: wgt::TextureFormat,
+        size: wgt::Extent3d,
         sample_count: u32,
     },
     ResolveAttachment {

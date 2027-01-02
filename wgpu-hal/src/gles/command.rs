@@ -107,6 +107,42 @@ impl Drop for super::CommandEncoder {
 }
 
 impl super::CommandEncoder {
+    /// Whether the color of a pass can be drawn straight into its resolve target with
+    /// `GL_EXT_multisampled_render_to_texture`, which is much faster than a blit on tiled GPUs.
+    ///
+    /// The samples are lost after the pass, and `GL_COLOR_ATTACHMENT0` has to be the only color
+    /// attachment.
+    fn can_resolve_implicitly(
+        &self,
+        desc: &crate::RenderPassDescriptor<super::QuerySet, super::TextureView>,
+    ) -> bool {
+        use crate::AttachmentOps as Ops;
+
+        let &[Some(ref color)] = desc.color_attachments else {
+            return false;
+        };
+        let to_texture = color
+            .resolve_target
+            .as_ref()
+            .is_some_and(|target| matches!(target.view.inner, super::TextureInner::Texture { .. }));
+        let kept = Ops::LOAD | Ops::STORE;
+
+        to_texture
+            && !color.ops.intersects(kept)
+            && self
+                .private_caps
+                .contains(super::PrivateCapabilities::MULTISAMPLED_RENDER_TO_TEXTURE)
+            && desc.depth_stencil_attachment.as_ref().is_none_or(|at| {
+                let aspects = at.target.view.aspects;
+                self.private_caps
+                    .contains(super::PrivateCapabilities::MULTISAMPLED_RENDER_TO_TEXTURE_DEPTH)
+                    && !(aspects.contains(crate::FormatAspects::DEPTH)
+                        && at.depth_ops.intersects(kept))
+                    && !(aspects.contains(crate::FormatAspects::STENCIL)
+                        && at.stencil_ops.intersects(kept))
+            })
+    }
+
     fn rebind_stencil_func(&mut self) {
         fn make(s: &super::StencilSide, face: u32) -> C {
             C::SetStencilFunc {
@@ -555,19 +591,13 @@ impl crate::CommandEncoder for super::CommandEncoder {
                     .commands
                     .push(C::ResetFramebuffer { is_default: false });
 
+                let implicit_resolve = self.can_resolve_implicitly(desc);
+
                 for (i, cat) in desc.color_attachments.iter().enumerate() {
                     if let Some(cat) = cat.as_ref() {
                         let attachment = glow::COLOR_ATTACHMENT0 + i as u32;
-                        // Try to use the multisampled render-to-texture extension to avoid resolving
-                        if let Some(ref rat) = cat.resolve_target {
-                            if matches!(rat.view.inner, super::TextureInner::Texture { .. })
-                                && self.private_caps.contains(
-                                    super::PrivateCapabilities::MULTISAMPLED_RENDER_TO_TEXTURE,
-                                )
-                                && !cat.ops.contains(crate::AttachmentOps::STORE)
-                                // Extension specifies that only COLOR_ATTACHMENT0 is valid
-                                && i == 0
-                            {
+                        if implicit_resolve {
+                            if let Some(ref rat) = cat.resolve_target {
                                 self.cmd_buffer.commands.push(C::BindAttachment {
                                     attachment,
                                     view: rat.view.clone(),
@@ -600,11 +630,20 @@ impl crate::CommandEncoder for super::CommandEncoder {
                         crate::FormatAspects::STENCIL => glow::STENCIL_ATTACHMENT,
                         _ => glow::DEPTH_STENCIL_ATTACHMENT,
                     };
-                    self.cmd_buffer.commands.push(C::BindAttachment {
-                        attachment,
-                        view: dsat.target.view.clone(),
-                        depth_slice: None,
-                        sample_count: 1,
+                    self.cmd_buffer.commands.push(if implicit_resolve {
+                        C::BindImplicitDepth {
+                            attachment,
+                            format: dsat.target.view.format,
+                            size: desc.extent,
+                            sample_count: desc.sample_count,
+                        }
+                    } else {
+                        C::BindAttachment {
+                            attachment,
+                            view: dsat.target.view.clone(),
+                            depth_slice: None,
+                            sample_count: 1,
+                        }
                     });
                     if aspects.contains(crate::FormatAspects::DEPTH)
                         && dsat.depth_ops.contains(crate::AttachmentOps::STORE_DISCARD)
