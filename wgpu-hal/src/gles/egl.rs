@@ -208,9 +208,19 @@ struct EglContext {
     display: khronos_egl::Display,
     raw: khronos_egl::Context,
     pbuffer: Option<khronos_egl::Surface>,
+    /// Held while the context is current. Every adapter of an instance uses the same context, and it
+    /// can only be current on one thread.
+    lock: Arc<Mutex<()>>,
 }
 
 impl EglContext {
+    #[track_caller]
+    fn lock(&self) -> MutexGuard<'_, ()> {
+        self.lock
+            .try_lock_for(Duration::from_secs(CONTEXT_LOCK_TIMEOUT_SECS))
+            .expect("Could not lock EGL context. This is most-likely a deadlock.")
+    }
+
     fn make_current(&self) {
         self.instance
             .make_current(self.display, self.pbuffer, self.pbuffer, Some(self.raw))
@@ -284,6 +294,7 @@ impl Drop for AdapterContext {
         // NOTE: This is only set to `None` by `Adapter::new_external` which
         // requires the context to be current when anything that may be holding
         // the `Arc<AdapterShared>` is dropped.
+        let _lock = self.egl.as_ref().map(EglContext::lock);
         let _guard = self.egl.as_ref().map(|egl| {
             egl.make_current();
             CurrentGuard(egl)
@@ -304,6 +315,7 @@ struct EglContextLock<'a> {
 pub struct AdapterContextLock<'a> {
     glow: MutexGuard<'a, ManuallyDrop<glow::Context>>,
     egl: Option<EglContextLock<'a>>,
+    _lock: Option<MutexGuard<'a, ()>>,
 }
 
 impl<'a> core::ops::Deref for AdapterContextLock<'a> {
@@ -348,6 +360,7 @@ impl AdapterContext {
     /// do rendering.
     #[track_caller]
     pub fn lock<'a>(&'a self) -> AdapterContextLock<'a> {
+        let lock = self.egl.as_ref().map(EglContext::lock);
         let glow = self
             .glow
             // Don't lock forever. If it takes longer than 1 second to get the lock we've got a
@@ -363,7 +376,11 @@ impl AdapterContext {
             }
         });
 
-        AdapterContextLock { glow, egl }
+        AdapterContextLock {
+            glow,
+            egl,
+            _lock: lock,
+        }
     }
 }
 
@@ -691,6 +708,7 @@ impl Inner {
                 raw: context,
                 pbuffer,
                 version,
+                lock: Arc::default(),
             },
             version,
             supports_native_window,
@@ -1073,6 +1091,7 @@ impl crate::Instance for Instance {
         _surface_hint: Option<&Surface>,
     ) -> Vec<crate::ExposedAdapter<super::Api>> {
         let inner = self.inner.lock();
+        let lock = inner.egl.lock();
         inner.egl.make_current();
 
         let mut gl = unsafe {
@@ -1108,6 +1127,7 @@ impl crate::Instance for Instance {
         // below but before AdapterContext is constructed.
         let gl = ManuallyDrop::new(gl);
         inner.egl.unmake_current();
+        drop(lock);
 
         unsafe {
             super::Adapter::expose(
@@ -1198,6 +1218,7 @@ impl Surface {
         context: &AdapterContext,
         damage_rects: &[wgt::Rect<u32>],
     ) -> Result<(), crate::SurfaceError> {
+        let _lock = self.egl.lock();
         let gl = unsafe { context.get_without_egl_lock() };
         let swapchain = self.swapchain.read();
         let sc = swapchain.as_ref().ok_or(crate::SurfaceError::Other(
