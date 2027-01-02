@@ -1003,6 +1003,10 @@ impl Device {
         &self,
         poll_type: wgt::PollType<crate::SubmissionIndex>,
     ) -> (UserClosures, Result<wgt::PollStatus, WaitIdleError>) {
+        // Wait before taking the snatch lock: presenting and destroying need it exclusively,
+        // and would otherwise stall, with everyone who queues up behind them, until the GPU is done.
+        let poll_type = self.wait_unlocked(poll_type);
+
         let snatch_guard = self.snatchable_lock.read();
         let maintain_result = self.maintain(poll_type, snatch_guard);
 
@@ -1013,6 +1017,41 @@ impl Device {
         self.deferred_resource_destruction();
 
         maintain_result
+    }
+
+    /// Waits for what `poll_type` asks for without holding any lock, and returns the poll
+    /// that is left to do, which doesn't block unless the wait failed.
+    fn wait_unlocked(
+        &self,
+        poll_type: wgt::PollType<crate::SubmissionIndex>,
+    ) -> wgt::PollType<crate::SubmissionIndex> {
+        let wgt::PollType::Wait {
+            submission_index,
+            timeout,
+        } = poll_type
+        else {
+            return poll_type;
+        };
+        let last = self
+            .last_successful_submission_index
+            .load(Ordering::Acquire);
+        // `maintain` reports an index that is out of range.
+        if submission_index.is_some_and(|index| index > last) {
+            return poll_type;
+        }
+        let index = submission_index.unwrap_or(last);
+        let timed_out = matches!(
+            unsafe { self.raw().wait(self.fence.as_ref(), index, timeout) },
+            Ok(false)
+        );
+        wgt::PollType::Wait {
+            submission_index: Some(index),
+            timeout: if timed_out {
+                Some(core::time::Duration::ZERO)
+            } else {
+                timeout
+            },
+        }
     }
 
     /// Check the current status of the GPU and process any submissions that have
