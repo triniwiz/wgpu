@@ -912,6 +912,18 @@ impl crate::Instance for Instance {
                 .map_err(instance_err("failed to get XCB display"))?;
                 (display, WindowKind::X11)
             }
+            // Some drivers, like Mali on Tizen, support Wayland without the platform extension.
+            // EGLImages can only be shared within one display, so use the app's.
+            (Some(Rdh::Wayland(wayland_display_handle)), _)
+                if !client_ext_str.contains("EGL_MESA_platform_surfaceless") =>
+            {
+                log::debug!("Using Wayland's display without a platform extension");
+                let display = unsafe { egl.get_display(wayland_display_handle.display.as_ptr()) }
+                    .ok_or_else(|| {
+                    crate::InstanceError::new("Failed to get Wayland display".into())
+                })?;
+                (display, WindowKind::Wayland)
+            }
             x if client_ext_str.contains("EGL_MESA_platform_surfaceless") => {
                 log::debug!(
                     "No (or unknown) windowing system ({x:?}) present. Using surfaceless platform"
