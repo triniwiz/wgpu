@@ -743,6 +743,27 @@ impl super::Adapter {
             super::PrivateCapabilities::MULTISAMPLED_RENDER_TO_TEXTURE,
             extensions.contains("GL_EXT_multisampled_render_to_texture"),
         );
+        #[cfg(all(unix, native))]
+        let renderbuffer_storage_multisample_ext =
+            context
+                .egl_instance()
+                .filter(|_| {
+                    private_caps
+                        .contains(super::PrivateCapabilities::MULTISAMPLED_RENDER_TO_TEXTURE)
+                })
+                .and_then(|egl| egl.get_proc_address("glRenderbufferStorageMultisampleEXT"))
+                .map(|address| unsafe {
+                    core::mem::transmute::<
+                        extern "system" fn(),
+                        super::RenderbufferStorageMultisampleExt,
+                    >(address)
+                });
+        #[cfg(not(all(unix, native)))]
+        let renderbuffer_storage_multisample_ext = None;
+        private_caps.set(
+            super::PrivateCapabilities::MULTISAMPLED_RENDER_TO_TEXTURE_DEPTH,
+            renderbuffer_storage_multisample_ext.is_some(),
+        );
         private_caps.set(
             super::PrivateCapabilities::TEXTURE_FORMAT_NORM16,
             supports_16bit_norm,
@@ -992,6 +1013,7 @@ impl super::Adapter {
             adapter: super::Adapter {
                 shared: Arc::new(super::AdapterShared {
                     context,
+                    renderbuffer_storage_multisample_ext,
                     private_caps,
                     workarounds,
                     features,
@@ -1173,6 +1195,7 @@ impl crate::Adapter for super::Adapter {
                     .map_err(|_| crate::DeviceError::OutOfMemory)?,
                 copy_fbo: unsafe { gl.create_framebuffer() }
                     .map_err(|_| crate::DeviceError::OutOfMemory)?,
+                implicit_depth: Mutex::new(None),
                 shader_clear_program,
                 zero_buffer,
                 temp_query_results: Mutex::new(Vec::new()),
